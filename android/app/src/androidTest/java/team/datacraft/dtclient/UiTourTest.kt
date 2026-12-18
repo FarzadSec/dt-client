@@ -49,6 +49,13 @@ class UiTourTest {
         shell("screencap -p /data/local/tmp/screens/$name.png")
     }
 
+    private fun statsAtPanel(panel: String): List<org.json.JSONObject> = runCatching {
+        val conn = java.net.URL("$panel/app/v1/stats").openConnection() as java.net.HttpURLConnection
+        conn.setRequestProperty("Authorization", "Bearer test-session-token")
+        val list = org.json.JSONArray(conn.inputStream.bufferedReader().use { it.readText() })
+        (0 until list.length()).map { list.getJSONObject(it) }
+    }.getOrDefault(emptyList())
+
     private fun waitFor(ms: Long, done: () -> Boolean): Boolean {
         val end = System.currentTimeMillis() + ms
         while (System.currentTimeMillis() < end) {
@@ -99,6 +106,10 @@ class UiTourTest {
             assertTrue("signed in by the link", waitFor(20_000) { Repo.signedIn.value })
             assertEquals("demo-user", Repo.lastUsername())
             see("the home page's search", By.desc(fa("searchLocations")))
+            // The panel collects connection results: the app asks once, on the home page.
+            see("the question about connection results", By.text(fa("statsYes")))
+            device.findObject(By.text(fa("statsYes"))).click()
+            assertTrue("results shared", waitFor(5000) { Repo.settings.value.shareStats == true })
             shot("03-home")
             device.swipe(device.displayWidth / 2, device.displayHeight * 3 / 4, device.displayWidth / 2, device.displayHeight / 4, 40)
             shot("04-home-plan")
@@ -136,6 +147,9 @@ class UiTourTest {
             DtVpnService.disconnect(context)
             assertTrue("disconnected: ${VpnState.status.value}", waitFor(15_000) { VpnState.status.value.state == ConnState.Disconnected })
             shot("15-disconnected-light")
+            // The attempt that connected reached the panel when the app disconnected.
+            val arrived = waitFor(15_000) { statsAtPanel(panel).any { it.optBoolean("ok") && it.optString("os") == "android" } }
+            assertTrue("connection results at the panel: ${statsAtPanel(panel)}", arrived)
             Repo.updateSettings { Settings() }
         }
     }
