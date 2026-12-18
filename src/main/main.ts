@@ -25,6 +25,7 @@ import { checkUpdate } from './update';
 import { windowsKit } from './os/windows';
 import { SessionLog, tail } from './log';
 import { realDelays, wireguardLocations } from './pinger';
+import { readClientKey } from '../helper/clientKeys';
 import { RemoteVpn } from './remoteVpn';
 import { accountId, Store } from './store';
 import { setAutostart } from './system/autostart';
@@ -694,7 +695,8 @@ app.whenReady().then(async () => {
   if (system === 'windows') {
     vpn = new Vpn({ bin: binDir, work: path.join(app.getPath('userData'), 'run') }, windowsKit, log);
   } else {
-    const remote = new RemoteVpn(helperSocket[system], system === 'macos' ? 'helper_unreachable_macos' : 'helper_unreachable');
+    const helperOs = system;
+    const remote = new RemoteVpn(helperSocket[helperOs], helperOs === 'macos' ? 'helper_unreachable_macos' : 'helper_unreachable', () => readClientKey(helperOs));
     vpn = remote;
     void remote.sync();
   }

@@ -12,6 +12,7 @@ import { macosKit } from '../main/os/macos';
 import { applyHostsLock } from '../main/system/hosts';
 import { run } from '../main/system/run';
 import { Vpn } from '../main/vpn';
+import { ClientKeys, clientKeyDir, desktopUids } from './clientKeys';
 import { sanitizeConnect, sanitizeLock } from './sanitize';
 
 // Runs as root (systemd on Linux, launchd on macOS): the engines need it for the tunnel,
@@ -38,7 +39,14 @@ async function flushNames(): Promise<void> {
 applyHostsLock([], '0.0.0.0');
 
 const vpn = new Vpn({ bin: path.join(__dirname, '..', 'bin'), work }, os === 'macos' ? macosKit : linuxKit, log.write);
+// Only a client that showed its user's key (hello) is answered or told anything.
 const clients = new Set<net.Socket>();
+const keys = new ClientKeys({ dir: clientKeyDir[os], uids: () => desktopUids(os), own: (file, uid) => fs.chownSync(file, uid, -1) });
+try {
+  keys.refresh();
+} catch (err) {
+  log.write('helper', `making the users' keys failed: ${err instanceof Error ? err.message : String(err)}`);
+}
 
 function send(socket: net.Socket, message: HelperMessage): void {
   if (!socket.destroyed) socket.write(`${JSON.stringify(message)}\n`);
@@ -55,10 +63,26 @@ vpn.on('attempt', (value) => {
   for (const socket of clients) send(socket, { event: 'attempt', value });
 });
 
-async function answer(req: HelperRequest): Promise<unknown> {
+let keysRefreshed = 0;
+
+function hello(socket: net.Socket, params: unknown): unknown {
+  const key = (params as { key?: unknown } | null)?.key;
+  let uid = keys.check(key);
+  // A user who signed in since the keys were made has none yet: made now, and the app asks again.
+  if (uid === null && Date.now() - keysRefreshed > 5000) {
+    keysRefreshed = Date.now();
+    keys.refresh();
+    uid = keys.check(key);
+  }
+  if (uid === null) throw new Error('unauthorized');
+  clients.add(socket);
+  return { version: helperProtocolVersion, os };
+}
+
+async function answer(socket: net.Socket, req: HelperRequest): Promise<unknown> {
+  if (req.method === 'hello') return hello(socket, req.params);
+  if (!clients.has(socket)) throw new Error('unauthorized');
   switch (req.method) {
-    case 'hello':
-      return { version: helperProtocolVersion, os };
     case 'status':
       return vpn.status();
     case 'connect': {
@@ -81,7 +105,6 @@ async function answer(req: HelperRequest): Promise<unknown> {
 }
 
 const server = net.createServer((socket) => {
-  clients.add(socket);
   socket.on(
     'data',
     lineSplitter(
@@ -94,11 +117,12 @@ const server = net.createServer((socket) => {
           return;
         }
         if (!Number.isSafeInteger(req.id)) return;
-        answer(req).then(
+        answer(socket, req).then(
           (value) => send(socket, { id: req.id, ok: true, value }),
           (err: unknown) => {
-            log.write('helper', `${req.method} failed: ${err instanceof Error ? err.message : String(err)}`);
-            send(socket, { id: req.id, ok: false, code: err instanceof Error && err.message === 'bad_request' ? 'bad_request' : 'helper_error' });
+            const message = err instanceof Error ? err.message : String(err);
+            log.write('helper', `${req.method} failed: ${message}`);
+            send(socket, { id: req.id, ok: false, code: message === 'bad_request' || message === 'unauthorized' ? message : 'helper_error' });
           },
         );
       },

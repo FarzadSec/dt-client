@@ -35,6 +35,7 @@ const catalog: Record<string, [number, ErrorAction[]]> = {
   helper_unreachable: [401, ['report']],
   helper_unreachable_macos: [401, ['report']],
   helper_error: [402, ['retry', 'report']],
+  helper_unauthorized: [407, ['report']],
   engine_missing: [403, ['report']],
   openvpn_missing: [404, ['auto']],
   openvpn_missing_mac: [404, ['auto']],
