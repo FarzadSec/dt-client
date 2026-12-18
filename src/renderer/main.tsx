@@ -4,6 +4,7 @@ import '@fontsource-variable/inter';
 import '@fontsource-variable/vazirmatn';
 import 'flag-icons/css/flag-icons.min.css';
 import './styles/app.css';
+import './styles/v2.css';
 import { useOs } from '../shared/engines';
 import { App } from './App';
 

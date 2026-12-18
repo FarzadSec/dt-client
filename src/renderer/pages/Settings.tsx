@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState, type ReactElement, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react';
 
-import type { AccountSummary, AppProfile, ProtocolChoice, Settings, SplitApp } from '../../shared/types';
+import { parseLog } from '../../shared/logFormat';
+import type { AccountSummary, AppProfile, DiagnosticResult, ProtocolChoice, Settings, SplitApp } from '../../shared/types';
 import { siteName } from '../../shared/sites';
 import { Row, Select, Switch } from '../components/Controls';
 import { EyeOffIcon, InfoIcon, LifebuoyIcon, LockIcon, PlusIcon, SlidersIcon, SplitIcon, TrashIcon, UserIcon, WifiIcon } from '../components/Icons';
@@ -246,7 +247,7 @@ const protocols: [ProtocolChoice, string, string][] = [
   ['l2tp', 'L2TP/IPsec', 'protoL2tp'],
 ];
 
-function Connection({ t, settings, onChange }: Props) {
+function Connection({ t, settings, profile, onChange }: Props) {
   const [dns, setDns] = useState(settings.dns);
   useEffect(() => setDns(settings.dns), [settings.dns]);
   return (
@@ -269,6 +270,11 @@ function Connection({ t, settings, onChange }: Props) {
         <Row title={t('customDns')} hint={t('customDnsHint')}>
           <input className="text-input" dir="ltr" value={dns} placeholder="1.1.1.1, 8.8.8.8" onChange={(e) => setDns(e.target.value)} onBlur={() => onChange({ dns: dns.trim() })} />
         </Row>
+        {profile.stats && (
+          <Row title={t('shareStats')} hint={t('shareStatsHint')}>
+            <Switch label={t('shareStats')} checked={settings.shareStats === true} onChange={(shareStats) => onChange({ shareStats })} />
+          </Row>
+        )}
       </Group>
     </>
   );
@@ -419,6 +425,110 @@ function Lock({ t, settings, onChange }: Props) {
   );
 }
 
+// The network check, a step at a time, with what to do about each step that failed.
+function NetworkCheck({ t }: { t: Translate }) {
+  const [results, setResults] = useState<DiagnosticResult[] | null>(null);
+  const [running, setRunning] = useState(false);
+  const run = async () => {
+    setRunning(true);
+    try {
+      setResults(await window.dt.diagnose());
+    } catch {
+      setResults([]);
+    } finally {
+      setRunning(false);
+    }
+  };
+  const mark: Record<DiagnosticResult['state'], string> = { ok: '✓', warn: '!', fail: '✕', skip: '–' };
+  return (
+    <>
+      <h3 className="group-title">{t('networkCheck')}</h3>
+      <Group>
+        <p className="muted report-hint">{t('networkCheckHint')}</p>
+        <div className="button-row">
+          <button type="button" className="btn btn-primary" disabled={running} onClick={() => void run()}>
+            {running ? t('checking') : t('runCheck')}
+          </button>
+        </div>
+        {results && results.length > 0 && (
+          <div className="checks">
+            {results.map((r, i) => (
+              <div key={`${r.id}-${i}`} className="check-row">
+                <span className={`check-dot ${r.state}`}>{mark[r.state]}</span>
+                <div>
+                  <b>{t(`check.${r.id}`)}</b>
+                  {(r.state === 'fail' || r.state === 'warn') && <p>{t(`checkFail.${r.id}`)}</p>}
+                </div>
+                {r.detail && (
+                  <span className="check-detail" dir="ltr">
+                    {r.detail}
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </Group>
+    </>
+  );
+}
+
+type LogFilter = 'all' | 'problems' | 'connection' | 'app';
+
+const connectionSources = new Set(['vpn', 'xray', 'sing-box', 'openvpn', 'l2tp', 'wireguard', 'ping', 'helper']);
+
+// The log as lines: problems, the connection's engines or the app on their own, and a search.
+function LogView({ t, text }: { t: Translate; text: string }) {
+  const [filter, setFilter] = useState<LogFilter>('all');
+  const [query, setQuery] = useState('');
+  const view = useRef<HTMLDivElement | null>(null);
+  const entries = useMemo(() => parseLog(text), [text]);
+  const shown = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return entries.filter((e) => {
+      if (filter === 'problems' && e.level === 'I') return false;
+      if (filter === 'connection' && !connectionSources.has(e.source)) return false;
+      if (filter === 'app' && (e.source === '' || connectionSources.has(e.source))) return false;
+      return !q || e.text.toLowerCase().includes(q) || e.session.includes(q);
+    });
+  }, [entries, filter, query]);
+  useEffect(() => {
+    if (view.current) view.current.scrollTop = view.current.scrollHeight;
+  }, [shown.length]);
+  const filters: [LogFilter, string][] = [
+    ['all', t('logAll')],
+    ['problems', t('logProblems')],
+    ['connection', t('logConnection')],
+    ['app', t('logApp')],
+  ];
+  return (
+    <>
+      <div className="log-tools">
+        <div className="chip-group" role="radiogroup">
+          {filters.map(([key, label]) => (
+            <button key={key} type="button" role="radio" aria-checked={filter === key} className={filter === key ? 'on' : ''} onClick={() => setFilter(key)}>
+              {label}
+            </button>
+          ))}
+        </div>
+        <input className="text-input" dir="ltr" value={query} placeholder={t('logSearch')} onChange={(e) => setQuery(e.target.value)} />
+        <span className="muted">{t('logLines', { n: shown.length })}</span>
+      </div>
+      <div className="log-list" dir="ltr" ref={view}>
+        {shown.map((e, i) => (
+          <div key={i} className={`log-line ${e.level}`}>
+            <span className="tm">{e.at.slice(11)}</span>
+            <span className="lv">{e.at ? e.level : ''}</span>
+            <span className="src">{e.source}</span>
+            <span className="ses">{e.session ? `#${e.session}` : ''}</span>
+            <span>{e.text}</span>
+          </div>
+        ))}
+      </div>
+    </>
+  );
+}
+
 type Sending = { state: 'idle' } | { state: 'sending' } | { state: 'sent'; id: string | null } | { state: 'failed'; code: string };
 
 // A report sends the log since the app started to the panel, which files it under this account.
@@ -427,12 +537,8 @@ function Support({ t, profile }: Props) {
   const [sending, setSending] = useState<Sending>({ state: 'idle' });
   const [log, setLog] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
-  const view = useRef<HTMLPreElement | null>(null);
 
   const loadLog = async () => setLog(await window.dt.logText());
-  useEffect(() => {
-    if (view.current) view.current.scrollTop = view.current.scrollHeight;
-  }, [log]);
 
   const send = async () => {
     setSending({ state: 'sending' });
@@ -451,6 +557,7 @@ function Support({ t, profile }: Props) {
 
   return (
     <>
+      <NetworkCheck t={t} />
       <h3 className="group-title">{t('reportProblem')}</h3>
       <Group>
         <p className="muted report-hint">{t('reportHint')}</p>
@@ -484,11 +591,7 @@ function Support({ t, profile }: Props) {
             </button>
           )}
         </div>
-        {log !== null && (
-          <pre ref={view} className="log-view" dir="ltr">
-            {log}
-          </pre>
-        )}
+        {log !== null && <LogView t={t} text={log} />}
       </Group>
     </>
   );
