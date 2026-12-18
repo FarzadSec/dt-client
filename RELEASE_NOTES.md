@@ -1,3 +1,19 @@
+**DT Connect 2.0.0**
+
+- **A new look.** A deeper navy theme with a power button at the centre of the home page; while it connects, the steps it is on (getting the servers, starting the tunnel, testing, securing) and which attempt it is. Light theme and Persian/English as before.
+- **A new live panel** under the map instead of the small chart inside it: the ping as a large figure with its quality, the average, jitter and loss of the last minute, download and upload speed and totals, and a smooth ping curve over the traffic. Hover (desktop) shows each second.
+- **Smarter connecting.** The app remembers which server worked on each network (Wi-Fi, mobile data) and tries it first. When the network changes it checks the tunnel and reconnects if it has to; a dropped connection is retried by itself (after 2, 5, 10, 20 and 40 seconds) instead of just stopping.
+- **The service is reached even when its address is blocked.** The panel can give backup addresses; the app tries them in turn for signing in, the subscription, reports and sign-out, and remembers the one that answered.
+- **TLS fragment per location.** For a location the panel marks, V2Ray sends its TLS hello in small pieces, which gets past filters that read the server name. TCP only; QUIC, Hysteria and WireGuard are left alone.
+- **Errors that say what to do.** Every error has a code (DT-xxx, for support) and buttons for what helps: try again, switch to Auto, pick another location, check the network, renew, refresh, or contact support. An expired plan, used-up traffic or a turned-off account is shown before connecting, not as a failed connection. A login the server refuses (OpenVPN, L2TP) says so instead of "could not connect".
+- **Network check.** Settings → Support (desktop) and Account → Report a problem (Android) check the internet, DNS, the service and each backup address, the clock, the app's service and which servers answer, one by one, with what to do about each step that fails.
+- **A clearer log.** Every line has its level and source, and each connection its own tag; the log viewer filters problems, connection and app lines, and searches.
+- **Renew button** on the plan card and in the plan warning, opening the panel's renew link (or support).
+- **Update notice.** When a newer version is on the download page, the app says so with a Download button.
+- **Connection results, if you agree.** When the service collects them, the app asks once whether to send how each connect attempt went (protocol, location, network type, time and error), without your account or device, so the service can see where connecting fails. It can be turned off in the settings at any time.
+- **Android: Quick Settings tile.** Connect and disconnect from the Quick Settings panel without opening the app.
+- **Linux and macOS: only your own user can control the VPN service.** The app proves it is a signed-in desktop user with a key the service gives that user alone; other local users and programs can no longer connect or disconnect it.
+
 **DT Connect 1.2.3**
 
 - **OpenVPN connects as soon as OpenVPN says it is connected.** The extra check that a test page comes back through the tunnel is gone for OpenVPN: on Windows it kept failing connections that worked. While connected, OpenVPN counts as stalled only when nothing at all comes in for 40 seconds (its server pings every 10), not when the test page is slow; the live ping still shows the test page.
