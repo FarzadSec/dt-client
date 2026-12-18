@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 
-import type { AppProfile, Engine, LiveSample, Settings, Status } from '../shared/types';
+import type { AppProfile, AttemptResult, Engine, LiveSample, Settings, Status } from '../shared/types';
 import { candidates, type Candidate } from './candidates';
 import { l2tpAccount } from './configs/l2tp';
 import { openvpnArgs, openvpnProfile, openvpnPushedAddress, openvpnUdp, unsafeOpenvpnDirective } from './configs/openvpn';
@@ -18,6 +18,19 @@ import type { LogFn } from './log';
 import type { L2tpDriver, SystemKit } from './os/kit';
 import { resolveNames } from './resolve';
 import { removeTunnel, WireguardWindowsConnection, wireguardTools } from './wireguardWindows';
+
+export interface ConnectOptions {
+  latency?: Map<string, number | null>;
+  avoid?: string;
+  preferred?: string;
+}
+
+// The error a connect that found nothing gives: a refused login names the account rather than the
+// network; a protocol the user chose is theirs to change; anything else asks for another location.
+export function connectError(settings: Settings, failures: string[]): string {
+  if (failures.length > 0 && failures.every((f) => f === 'auth_failed')) return 'auth_failed';
+  return settings.protocol !== 'auto' ? 'protocol_failed' : 'all_failed';
+}
 
 export interface VpnPaths {
   bin: string;
@@ -34,6 +47,8 @@ export interface Connection {
   stop(): Promise<void>;
   // Called once if the connection drops by itself; blocking means traffic stays held back.
   onLost(cb: (blocking: boolean) => void): void;
+  // Why start() gave false, as an error code (auth_failed, timeout, no_answer…), when the engine knows.
+  readonly failure?: string;
   // Bytes through the tunnel so far, for the live chart; null where the engine cannot tell.
   counters?(): Promise<Counters | null>;
 }
@@ -51,6 +66,7 @@ function logged(proc: EngineProcess, log: LogFn): EngineProcess {
 
 class XrayConnection implements Connection {
   readonly engine = 'xray' as const;
+  failure: string | undefined;
   private xray: EngineProcess | null = null;
   private tun: EngineProcess | null = null;
   private lost: ((blocking: boolean) => void) | null = null;
@@ -62,6 +78,7 @@ class XrayConnection implements Connection {
     private readonly paths: VpnPaths,
     private readonly kit: SystemKit,
     private readonly log: LogFn,
+    private readonly fragment = false,
   ) {}
 
   onLost(cb: (blocking: boolean) => void): void {
@@ -92,7 +109,8 @@ class XrayConnection implements Connection {
     const names = serverNames(outbound);
     const hosts = await resolveNames(names);
     for (const name of names) this.log('vpn', hosts[name] ? `${name} is ${hosts[name].join(', ')}` : `${name} did not resolve; Xray will try it itself`);
-    const options = { socksPort, httpPort, iranDirect: this.settings.iranDirect, adBlock: this.settings.adBlock, dns, hosts };
+    const options = { socksPort, httpPort, iranDirect: this.settings.iranDirect, adBlock: this.settings.adBlock, dns, hosts, fragment: this.fragment };
+    if (this.fragment) this.log('vpn', 'the TLS hello goes out in pieces (TLS fragment, set on the panel)');
     const xrayExe = path.join(this.paths.bin, this.kit.exe('xray'));
     const startXray = async (logLevel: 'info' | 'warning') => {
       writePrivate(xrayFile, JSON.stringify(xrayConfig(outbound, { ...options, logLevel }), null, 2));
@@ -105,12 +123,14 @@ class XrayConnection implements Connection {
     };
     // Tested with Xray's detailed log, which then shows only the test page's connection.
     if (!(await startXray('info'))) {
+      this.failure = 'engine_failed';
       await this.stop();
       return false;
     }
     const started = Date.now();
     if (!(await probeThroughProxy(httpPort, 12_000))) {
       this.log('vpn', `no answer through this config (test page https://www.gstatic.com/generate_204, ${Date.now() - started} ms)`);
+      this.failure = 'no_answer';
       await this.stop();
       return false;
     }
@@ -139,6 +159,7 @@ class XrayConnection implements Connection {
     await new Promise((r) => setTimeout(r, 2500));
     if (!tun.alive) {
       this.log('vpn', 'the system tunnel (sing-box) stopped while starting (its error is above)');
+      this.failure = 'tunnel_failed';
       await this.stop();
       return false;
     }
@@ -212,6 +233,7 @@ class OpenvpnConnection implements Connection {
   // "Initialization Sequence Completed" is the check: a test page on top of it kept failing working
   // Windows connections, so OpenVPN skips it and its stalls come from its own byte counters.
   readonly verified = true;
+  failure: string | undefined;
   private proc: EngineProcess | null = null;
   private managementPort = 0;
   private management = new ManagementLink();
@@ -257,7 +279,10 @@ class OpenvpnConnection implements Connection {
       this.log('vpn', 'trying again without Data Channel Offload (TAP adapter)');
       up = await this.run(exe, profileFile, true);
     }
-    if (!up.ok) return false;
+    if (!up.ok) {
+      this.failure = up.authFailed ? 'auth_failed' : up.timedOut ? 'timeout' : 'engine_failed';
+      return false;
+    }
     await this.kit.openvpnUp(dnsServers(this.settings.dns));
     this.proc?.on('exit', ({ expected }: { expected: boolean }) => {
       this.management.close();
@@ -271,7 +296,7 @@ class OpenvpnConnection implements Connection {
     return this.management.totals;
   }
 
-  private async run(exe: string, profileFile: string, disableDco: boolean): Promise<{ ok: boolean; dcoTrouble: boolean; authFailed: boolean }> {
+  private async run(exe: string, profileFile: string, disableDco: boolean): Promise<{ ok: boolean; dcoTrouble: boolean; authFailed: boolean; timedOut: boolean }> {
     this.managementPort = await freePort();
     const proc = logged(
       new EngineProcess('openvpn', exe, openvpnArgs(profileFile, this.managementPort, this.kit.os, { disableDco, udp: this.udp }), path.join(this.paths.work, 'openvpn.log'), path.dirname(exe)),
@@ -297,7 +322,7 @@ class OpenvpnConnection implements Connection {
       await this.stop();
     }
     // A timeout is the network's doing; an error at start may be the adapter's.
-    return { ok, dcoTrouble: dcoTrouble || fatal, authFailed };
+    return { ok, dcoTrouble: dcoTrouble || fatal, authFailed, timedOut: !ok && !fatal && !authFailed };
   }
 
   async stop(): Promise<void> {
@@ -325,6 +350,7 @@ class L2tpConnection implements Connection {
   private watch: NodeJS.Timeout | null = null;
   private lost: ((blocking: boolean) => void) | null = null;
   notice: string | undefined;
+  failure: string | undefined;
 
   constructor(
     private readonly candidate: Candidate,
@@ -349,6 +375,7 @@ class L2tpConnection implements Connection {
     this.notice = result.notice;
     if (!result.ok) {
       this.log('vpn', `L2TP did not connect${result.notice ? ` (${result.notice})` : ''}`);
+      this.failure = result.notice ?? 'engine_failed';
       return false;
     }
     this.watch = setInterval(async () => {
@@ -444,50 +471,65 @@ export class Vpn extends EventEmitter {
     return status;
   }
 
-  // avoid: a protocol that just stopped passing traffic, tried after the others (Auto's switch).
-  async connect(profile: AppProfile, settings: Settings, locationId: number | null, latency?: Map<string, number | null>, avoid?: string): Promise<Status> {
+  // latency: each link's ping, for the fastest location; avoid: a protocol that just stopped passing
+  // traffic, tried after the others (Auto's switch); preferred: the link that last connected on this network.
+  async connect(profile: AppProfile, settings: Settings, locationId: number | null, opts: ConnectOptions = {}): Promise<Status> {
     if (this.current.state !== 'disconnected' || this.current.blocking || this.pending) await this.disconnect();
     const attempt = ++this.attempt;
-    const list = candidates(profile, locationId, settings.protocol, latency, avoid);
-    this.log('vpn', `connect to ${locationId === null ? 'the fastest location' : `location ${locationId}`}, protocol ${settings.protocol}: ${list.length} config(s) to try`);
+    const session = randomBytes(3).toString('hex');
+    const list = candidates(profile, locationId, settings.protocol, opts.latency, opts.avoid, opts.preferred);
+    this.log('vpn', `#${session} connect to ${locationId === null ? 'the fastest location' : `location ${locationId}`}, protocol ${settings.protocol}: ${list.length} config(s) to try${opts.preferred && list[0]?.config.link === opts.preferred ? ' (the one that worked on this network first)' : ''}`);
     if (list.length === 0) return this.set({ state: 'disconnected', error: 'no_config' });
-    this.set({ state: 'connecting', locationId });
+    this.set({ state: 'connecting', locationId, stage: 'preparing', attempts: list.length, session });
 
     let notice: string | undefined;
-    let silent = 0;
+    const failures: string[] = [];
     for (const [i, candidate] of list.entries()) {
       if (attempt !== this.attempt) return this.current;
       const serverId = candidate.config.locationId ?? null;
-      this.set({ state: 'connecting', locationId, serverId, configName: candidate.config.name, protocol: candidate.config.protocol });
-      this.log('vpn', `(${i + 1}/${list.length}) trying ${candidate.config.protocol} "${candidate.config.name}" of location ${serverId ?? '-'}`);
-      const connection = this.connectionFor(candidate, settings);
+      const trying = { state: 'connecting' as const, locationId, serverId, configName: candidate.config.name, protocol: candidate.config.protocol, attempt: i + 1, attempts: list.length, session };
+      this.set({ ...trying, stage: 'starting' });
+      this.log('vpn', `#${session} (${i + 1}/${list.length}) trying ${candidate.config.protocol} "${candidate.config.name}" of location ${serverId ?? '-'}`);
+      const fragment = profile.locations.find((l) => l.id === serverId)?.fragment === true;
+      const connection = this.connectionFor(candidate, settings, fragment);
       if (!connection) {
         this.log('vpn', 'this system cannot run it');
         continue;
       }
       let ok = false;
+      let failure: string | undefined;
       const started = Date.now();
       this.pending = connection;
       try {
         ok = await connection.start();
+        if (!ok) failure = connection.failure;
         // Up is not enough: the test page has to come back through the tunnel, or nothing would.
         if (ok && !connection.verified && attempt === this.attempt) {
+          this.set({ ...trying, stage: 'testing' });
           ok = await (this.options.checkTraffic ?? (() => this.passesTraffic(this.tunnelRoute(connection, settings))))();
           if (!ok) {
-            silent++;
+            failure = 'no_traffic';
             this.log('vpn', 'the tunnel is up but the test page did not come back through it; trying the next');
             await connection.stop();
           }
         }
       } catch (err) {
         this.log('vpn', `failed: ${err instanceof Error ? err.message : String(err)}`);
+        failure = 'engine_missing';
         if (String(err).includes('engine_missing:openvpn') && this.kit.os !== 'windows') notice = this.kit.os === 'macos' ? 'openvpn_missing_mac' : 'openvpn_missing';
         else if (String(err).includes('engine_missing')) notice = 'engine_missing';
       }
       if (this.pending === connection) this.pending = null;
       if (connection instanceof L2tpConnection && connection.notice) notice = connection.notice;
-      this.log('vpn', ok ? `connected in ${Date.now() - started} ms` : `did not connect (${Date.now() - started} ms)`);
+      const ms = Date.now() - started;
+      this.log('vpn', ok ? `connected in ${ms} ms` : `did not connect (${ms} ms${failure ? `, ${failure}` : ''})`);
+      // A connect the user cancelled says nothing about the config.
+      if (attempt === this.attempt) {
+        const result: AttemptResult = { at: started, protocol: candidate.config.protocol, link: candidate.config.link, locationId: serverId, ok, ms, ...(ok ? {} : { error: failure ?? 'start_failed' }) };
+        this.emit('attempt', result);
+      }
       if (!ok) {
+        failures.push(failure ?? 'start_failed');
         // A WireGuard try reaches the server even when it fails, and the panel counts the account's
         // seat until the peer has been quiet a while: it is told the device left at once.
         if (candidate.config.protocol === 'wireguard') this.emit('attemptFailed', { protocol: 'wireguard', locationId: serverId });
@@ -499,6 +541,7 @@ export class Vpn extends EventEmitter {
       }
       this.connection = connection;
       connection.onLost((blocking) => void this.dropped(blocking));
+      this.set({ ...trying, stage: 'securing' });
       // Queued before anything below can wait, so a disconnect's restore always comes after it.
       await this.pointSystemDns(connection, settings);
       await this.applyPrivacy(profile, settings, candidate.config.locationId ?? null, connection.engine);
@@ -513,16 +556,15 @@ export class Vpn extends EventEmitter {
         protocol: candidate.config.protocol,
         address: (connection as Connection).address,
         since: Date.now(),
-        notice: notice ?? (avoid && candidate.config.protocol !== avoid ? 'switched' : undefined),
+        session,
+        notice: notice ?? (opts.avoid && candidate.config.protocol !== opts.avoid ? 'switched' : undefined),
       });
       this.watch(connection, attempt);
       return status;
     }
     if (attempt !== this.attempt) return this.current;
-    this.log('vpn', 'no config connected');
-    // A chosen protocol that would not carry traffic now: the user is told to pick another.
-    const error = settings.protocol !== 'auto' ? 'protocol_failed' : 'all_failed';
-    return this.set({ state: 'disconnected', error, notice: notice ?? (silent > 0 ? 'no_traffic' : undefined) });
+    this.log('vpn', `#${session} no config connected`);
+    return this.set({ state: 'disconnected', locationId, error: connectError(settings, failures), notice: notice ?? (failures.includes('no_traffic') ? 'no_traffic' : undefined) });
   }
 
   // Google's empty page through the system's routes, a few tries while routes and DNS settle.
@@ -566,7 +608,7 @@ export class Vpn extends EventEmitter {
         const protocol = this.current.protocol;
         if (asked && asked.settings.protocol === 'auto' && protocol) {
           this.log('vpn', `${protocol} stopped passing traffic; Auto tries another protocol`);
-          void this.connect(asked.profile, asked.settings, asked.locationId, undefined, protocol);
+          void this.connect(asked.profile, asked.settings, asked.locationId, { avoid: protocol });
           return;
         }
         this.log('vpn', `${protocol ?? 'the connection'} stopped passing traffic`);
@@ -587,7 +629,7 @@ export class Vpn extends EventEmitter {
     this.monitor = null;
   }
 
-  private connectionFor(candidate: Candidate, settings: Settings): Connection | null {
+  private connectionFor(candidate: Candidate, settings: Settings, fragment: boolean): Connection | null {
     switch (candidate.engine) {
       case 'xray':
         // Windows runs WireGuard on the official engine; Xray's own WireGuard stays the fallback.
@@ -596,7 +638,7 @@ export class Vpn extends EventEmitter {
           if (tools) return new WireguardWindowsConnection(candidate, settings, tools, this.paths.bin, this.paths.work, this.log);
           this.log('vpn', 'the WireGuard engine is missing from the app; trying Xray\'s WireGuard');
         }
-        return new XrayConnection(candidate, settings, this.paths, this.kit, this.log);
+        return new XrayConnection(candidate, settings, this.paths, this.kit, this.log, fragment);
       case 'openvpn':
         return new OpenvpnConnection(candidate, settings, this.paths, this.kit, this.log);
       default:

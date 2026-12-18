@@ -25,13 +25,15 @@ export interface DelayOptions {
   insecure?: boolean;
 }
 
-export async function xrayDelays(configs: AppConfig[], paths: DelayPaths, log: LogFn, opts: DelayOptions = {}): Promise<Map<string, number | null>> {
+// fragmented: the locations whose configs the panel has the app send with the TLS hello in pieces.
+export async function xrayDelays(configs: AppConfig[], paths: DelayPaths, log: LogFn, opts: DelayOptions = {}, fragmented: Set<number> = new Set()): Promise<Map<string, number | null>> {
   const concurrency = opts.concurrency ?? 12;
   const out = new Map<string, number | null>(configs.map((c) => [c.link, null]));
-  const items: { config: AppConfig; outbound: Record<string, unknown>; port: number }[] = [];
+  const items: { config: AppConfig; outbound: Record<string, unknown>; port: number; fragment: boolean }[] = [];
   for (const config of configs) {
     const outbound = proxyOutboundFor(config);
-    if (Object.keys(outbound).length > 0) items.push({ config, outbound, port: await freePort() });
+    const fragment = typeof config.locationId === 'number' && fragmented.has(config.locationId);
+    if (Object.keys(outbound).length > 0) items.push({ config, outbound, port: await freePort(), fragment });
   }
   if (items.length === 0) return out;
   const names = [...new Set(items.flatMap((i) => serverNames(i.outbound)))];

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { useOs } from '../shared/engines';
 import { helperProtocolVersion, helperSocket, lineSplitter, type HelperMessage, type HelperRequest } from '../shared/helperProtocol';
 import { osOf } from '../shared/platform';
+import type { Status } from '../shared/types';
 import { SessionLog } from '../main/log';
 import { linuxKit } from '../main/os/linux';
 import { macosKit } from '../main/os/macos';
@@ -43,11 +44,15 @@ function send(socket: net.Socket, message: HelperMessage): void {
   if (!socket.destroyed) socket.write(`${JSON.stringify(message)}\n`);
 }
 
-vpn.on('status', (value) => {
+vpn.on('status', (value: Status) => {
+  log.tag = value.state === 'disconnected' ? '' : (value.session ?? '');
   for (const socket of clients) send(socket, { event: 'status', value });
 });
 vpn.on('live', (value) => {
   for (const socket of clients) send(socket, { event: 'live', value });
+});
+vpn.on('attempt', (value) => {
+  for (const socket of clients) send(socket, { event: 'attempt', value });
 });
 
 async function answer(req: HelperRequest): Promise<unknown> {
@@ -57,8 +62,8 @@ async function answer(req: HelperRequest): Promise<unknown> {
     case 'status':
       return vpn.status();
     case 'connect': {
-      const { profile, settings, locationId, latency } = sanitizeConnect(req.params);
-      return vpn.connect(profile, settings, locationId, latency);
+      const { profile, settings, locationId, latency, preferred } = sanitizeConnect(req.params);
+      return vpn.connect(profile, settings, locationId, { latency, preferred });
     }
     case 'disconnect':
       return vpn.disconnect();

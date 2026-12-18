@@ -3,6 +3,7 @@ import net from 'node:net';
 
 import { lineSplitter, type HelperMessage, type HelperMethod } from '../shared/helperProtocol';
 import type { AppProfile, Settings, Status } from '../shared/types';
+import type { ConnectOptions } from './vpn';
 
 // An error the helper answered with, as opposed to a helper that could not be reached.
 class HelperReply extends Error {
@@ -64,6 +65,7 @@ export class RemoteVpn extends EventEmitter {
   private onMessage(message: HelperMessage): void {
     if ('event' in message) {
       if (message.event === 'live') this.emit('live', message.value);
+      else if (message.event === 'attempt') this.emit('attempt', message.value);
       else this.set(message.value);
       return;
     }
@@ -91,12 +93,23 @@ export class RemoteVpn extends EventEmitter {
     }
   }
 
-  async connect(profile: AppProfile, settings: Settings, locationId: number | null, latency?: Map<string, number | null>): Promise<Status> {
+  async connect(profile: AppProfile, settings: Settings, locationId: number | null, opts: ConnectOptions = {}): Promise<Status> {
     try {
-      return this.set((await this.call('connect', { profile, settings, locationId, latency: latency ? [...latency] : [] })) as Status);
+      const params = { profile, settings, locationId, latency: opts.latency ? [...opts.latency] : [], preferred: opts.preferred };
+      return this.set((await this.call('connect', params)) as Status);
     } catch (err) {
       // A running helper that refused or failed says why; anything else means it is not there.
       return this.set({ state: 'disconnected', locationId, error: err instanceof HelperReply ? err.code : this.unreachable });
+    }
+  }
+
+  // Whether the helper answers, for the network check.
+  async reachable(): Promise<boolean> {
+    try {
+      await Promise.race([this.call('hello'), new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 3000))]);
+      return true;
+    } catch {
+      return false;
     }
   }
 

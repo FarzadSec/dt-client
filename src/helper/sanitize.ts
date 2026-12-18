@@ -6,6 +6,7 @@ export interface ConnectRequest {
   settings: Settings;
   locationId: number | null;
   latency: Map<string, number | null>;
+  preferred?: string;
 }
 
 function bad(): never {
@@ -31,7 +32,7 @@ function withoutFiles(value: unknown): unknown {
 function location(v: unknown): AppLocation | null {
   if (!isObject(v) || int(v.id) === null) return null;
   const timezone = str(v.timezone, 64);
-  return { id: v.id as number, name: str(v.name), countryCode: str(v.countryCode, 2), city: str(v.city), timezone: ianaZone.test(timezone) ? timezone : '' };
+  return { id: v.id as number, name: str(v.name), countryCode: str(v.countryCode, 2), city: str(v.city), timezone: ianaZone.test(timezone) ? timezone : '', fragment: v.fragment === true };
 }
 
 function config(v: unknown): AppConfig | null {
@@ -104,5 +105,6 @@ export function sanitizeConnect(params: unknown): ConnectRequest {
     settings: settings(params.settings),
     locationId,
     latency,
+    preferred: str(params.preferred, 1 << 16) || undefined,
   };
 }

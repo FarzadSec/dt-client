@@ -7,6 +7,8 @@ export interface AppLocation {
   countryCode: string;
   city: string;
   timezone: string;
+  // Manifold 0.27+: the TLS hello of this location's Xray configs goes out in pieces (SNI filtering).
+  fragment?: boolean;
 }
 
 export interface AppConfig {
@@ -47,6 +49,11 @@ export interface AppProfile {
   configs: AppConfig[];
   // Absent from panels older than Manifold 0.18.
   notices?: AppNotice[];
+  // Manifold 0.27+: the subscription link on the panel's other addresses, tried when its own fails;
+  // where the Renew button leads; whether the panel takes the results of connect attempts.
+  apiMirrors?: string[];
+  renewUrl?: string;
+  stats?: boolean;
 }
 
 export type Engine = 'xray' | 'openvpn' | 'l2tp';
@@ -104,6 +111,8 @@ export interface Settings {
   dismissedNotices: string[];
   seenNoticeId: number;
   seenAnnounce: string;
+  // Connect results sent to the panel without the account (null: not asked yet).
+  shareStats: boolean | null;
 }
 
 export const defaultSettings: Settings = {
@@ -132,9 +141,25 @@ export const defaultSettings: Settings = {
   dismissedNotices: [],
   seenNoticeId: 0,
   seenAnnounce: '',
+  shareStats: null,
 };
 
 export type ConnState = 'disconnected' | 'connecting' | 'connected' | 'disconnecting';
+
+// Where a connect is: fetching the profile and choosing, starting an engine, testing traffic through it,
+// then the system settings (DNS, privacy) before it counts as connected.
+export type ConnectStage = 'preparing' | 'starting' | 'testing' | 'securing';
+
+// One config tried by a connect, for the network memory and the panel's connection stats.
+export interface AttemptResult {
+  at: number;
+  protocol: string;
+  link: string;
+  locationId: number | null;
+  ok: boolean;
+  ms: number;
+  error?: string;
+}
 
 export interface Status {
   state: ConnState;
@@ -148,6 +173,12 @@ export interface Status {
   since?: number;
   error?: string;
   notice?: string;
+  stage?: ConnectStage;
+  // The config being tried and how many the connect has, while connecting.
+  attempt?: number;
+  attempts?: number;
+  // Names the connection in the log, from its connect to its end.
+  session?: string;
   // The connection dropped and the kill switch is holding traffic back until disconnect.
   blocking?: boolean;
 }
@@ -189,6 +220,21 @@ export interface ProfileUpdate {
   profile: AppProfile;
   fetchedAt: number;
   error?: string;
+}
+
+export type CheckState = 'ok' | 'warn' | 'fail' | 'skip';
+
+// One line of the network check: what it looked at, how it went and a number or name to show.
+export interface DiagnosticResult {
+  id: 'internet' | 'dns' | 'panel' | 'mirror' | 'clock' | 'service' | 'servers' | 'tunnel';
+  state: CheckState;
+  detail?: string;
+}
+
+// A newer DT Connect on the download page.
+export interface UpdateInfo {
+  version: string;
+  url: string;
 }
 
 // What the window can ask the main process for; preload exposes it as window.dt.
@@ -237,4 +283,8 @@ export interface DtApi {
   saveLog(): Promise<boolean>;
   // A line from the window for the log (an error it caught).
   log(text: string): void;
+  diagnose(): Promise<DiagnosticResult[]>;
+  // The newest version on the download page when it is newer than this one; null otherwise.
+  update(): Promise<UpdateInfo | null>;
+  onUpdate(listener: (update: UpdateInfo) => void): () => void;
 }

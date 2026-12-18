@@ -1,5 +1,5 @@
 import type { Os } from './platform';
-import type { LiveSample, Status } from './types';
+import type { AttemptResult, LiveSample, Status } from './types';
 
 // On Linux and macOS the engines run in a root helper (a systemd service or a LaunchDaemon);
 // the app talks to it with one JSON message per line over this socket.
@@ -8,7 +8,7 @@ export const helperSocket: Record<Exclude<Os, 'windows'>, string> = {
   macos: '/var/run/dt-connect.sock',
 };
 
-export const helperProtocolVersion = 1;
+export const helperProtocolVersion = 2;
 
 export type HelperMethod = 'hello' | 'status' | 'connect' | 'disconnect' | 'logs' | 'lockSites';
 
@@ -22,7 +22,8 @@ export type HelperMessage =
   | { id: number; ok: true; value: unknown }
   | { id: number; ok: false; code: string }
   | { event: 'status'; value: Status }
-  | { event: 'live'; value: LiveSample };
+  | { event: 'live'; value: LiveSample }
+  | { event: 'attempt'; value: AttemptResult };
 
 // Splits a byte stream into lines; a line longer than maxBytes ends the stream.
 export function lineSplitter(onLine: (line: string) => void, onOverflow: () => void, maxBytes = 4 << 20): (chunk: Buffer) => void {

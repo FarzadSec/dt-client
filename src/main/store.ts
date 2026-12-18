@@ -30,7 +30,21 @@ interface StateFile {
   deviceIdFallback?: string;
   settings?: Partial<Settings>;
   activity?: Activity;
+  // The config that last connected, per account and network (and per location for a chosen one).
+  networks?: Record<string, KnownGood>;
 }
+
+// A config is kept as a hash of its link: the link carries the account's credentials, which stay sealed.
+interface KnownGood {
+  config: string;
+  at: number;
+}
+
+export function configHash(link: string): string {
+  return createHash('sha256').update(link).digest('hex').slice(0, 24);
+}
+
+const knownNetworks = 40;
 
 export interface StoredSession {
   id: string;
@@ -202,6 +216,22 @@ export class Store {
 
   saveActivity(activity: Activity): void {
     this.state.activity = activity;
+    this.save();
+  }
+
+  // Of the links given, the one that last connected for this account on this network, to the location
+  // asked (null: the fastest).
+  knownGood(accountId: string, network: string, locationId: number | null, links: string[]): string | null {
+    if (!network) return null;
+    const hash = this.state.networks?.[`${accountId}|${network}|${locationId ?? '*'}`]?.config;
+    return hash ? (links.find((l) => configHash(l) === hash) ?? null) : null;
+  }
+
+  saveKnownGood(accountId: string, network: string, locationId: number | null, link: string, now = Date.now()): void {
+    if (!network) return;
+    const entries = Object.entries({ ...this.state.networks, [`${accountId}|${network}|${locationId ?? '*'}`]: { config: configHash(link), at: now } });
+    entries.sort(([, a], [, b]) => b.at - a.at);
+    this.state.networks = Object.fromEntries(entries.slice(0, knownNetworks));
     this.save();
   }
 

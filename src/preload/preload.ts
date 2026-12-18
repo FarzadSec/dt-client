@@ -1,7 +1,7 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
 
 import { osOf } from '../shared/platform';
-import type { DtApi, LiveSample, LockHit, ProfileUpdate, Status } from '../shared/types';
+import type { DtApi, LiveSample, LockHit, ProfileUpdate, Status, UpdateInfo } from '../shared/types';
 
 async function invoke<T>(channel: string, ...args: unknown[]): Promise<T> {
   const result = (await ipcRenderer.invoke(channel, ...args)) as { ok: true; value: T } | { ok: false; code: string };
@@ -72,6 +72,13 @@ const api: DtApi = {
   sendReport: (message) => invoke('sendReport', message),
   saveLog: () => invoke('saveLog'),
   log: (text) => ipcRenderer.send('log', String(text).slice(0, 4000)),
+  diagnose: () => invoke('diagnose'),
+  update: () => invoke('update'),
+  onUpdate: (listener) => {
+    const wrapped = (_event: IpcRendererEvent, update: UpdateInfo) => listener(update);
+    ipcRenderer.on('update', wrapped);
+    return () => ipcRenderer.off('update', wrapped);
+  },
 };
 
 contextBridge.exposeInMainWorld('dt', api);

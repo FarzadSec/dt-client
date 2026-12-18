@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { levelOf } from '../shared/logFormat';
 import { redact } from '../shared/redact';
 
 export type LogFn = (source: string, text: string) => void;
@@ -18,6 +19,8 @@ export class SessionLog {
   private readonly secrets = new Set<string>();
   private file: string | null = null;
   private previousFile: string | null = null;
+  // The connection lines belong to while one is up or being made: its #id, from connect to its end.
+  tag = '';
 
   constructor(private readonly maxBytes = 1_500_000) {}
 
@@ -53,7 +56,8 @@ export class SessionLog {
     for (const raw of String(text).split(/\r?\n/)) {
       const line = raw.trimEnd();
       if (!line) continue;
-      chunk += `${at} [${source}] ${redact(line, this.secrets)}\n`;
+      const clean = redact(line, this.secrets);
+      chunk += `${at} ${levelOf(clean)} [${source}]${this.tag ? ` #${this.tag}` : ''} ${clean}\n`;
     }
     if (!chunk) return;
     this.lines.push(chunk);
