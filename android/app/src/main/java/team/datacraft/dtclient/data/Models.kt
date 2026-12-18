@@ -15,7 +15,8 @@ data class Account(
     val devices: Int,
 )
 
-data class Location(val id: Int, val name: String, val countryCode: String, val city: String, val timezone: String)
+// fragment (Manifold 0.27+): the TLS hello of this location's Xray configs goes out in pieces.
+data class Location(val id: Int, val name: String, val countryCode: String, val city: String, val timezone: String, val fragment: Boolean = false)
 
 data class Config(val protocol: String, val name: String, val link: String, val locationId: Int?, val outbound: JSONObject?)
 
@@ -30,6 +31,11 @@ data class Profile(
     val configs: List<Config>,
     val notices: List<Notice>,
     val raw: String,
+    // Manifold 0.27+: the subscription link on the panel's other addresses, where Renew leads, and
+    // whether the panel takes the results of connect attempts.
+    val apiMirrors: List<String> = emptyList(),
+    val renewUrl: String = "",
+    val stats: Boolean = false,
 ) {
     companion object {
         fun parse(text: String): Profile {
@@ -46,7 +52,7 @@ data class Profile(
                 devices = a.optInt("devices"),
             )
             val locations = (o.optJSONArray("locations") ?: JSONArray()).objects().map {
-                Location(it.optInt("id"), it.optString("name"), it.optString("countryCode").uppercase(), it.optString("city"), it.optString("timezone"))
+                Location(it.optInt("id"), it.optString("name"), it.optString("countryCode").uppercase(), it.optString("city"), it.optString("timezone"), it.optBoolean("fragment", false))
             }
             val configs = (o.optJSONArray("configs") ?: JSONArray()).objects().map {
                 Config(
@@ -62,7 +68,11 @@ data class Profile(
                 .map { Notice(it.optInt("id"), it.optString("body").trim(), it.optString("level"), it.optLong("createdAt")) }
                 .filter { it.body.isNotEmpty() && it.level in levels }
                 .sortedByDescending { it.id }
-            return Profile(account, o.optString("title"), o.optString("supportUrl"), o.optString("announce").trim(), locations, configs, notices, text)
+            val mirrors = (o.optJSONArray("apiMirrors") ?: JSONArray()).let { arr -> (0 until arr.length()).map { arr.optString(it).trim() }.filter { it.isNotEmpty() } }
+            return Profile(
+                account, o.optString("title"), o.optString("supportUrl"), o.optString("announce").trim(), locations, configs, notices, text,
+                apiMirrors = mirrors, renewUrl = o.optString("renewUrl"), stats = o.optBoolean("stats", false),
+            )
         }
     }
 }
@@ -106,7 +116,14 @@ data class Status(
     val error: String = "",
     // stalled: the protocol stopped passing traffic; switched: Auto moved to another protocol for that.
     val notice: String = "",
+    // While connecting: preparing, starting, testing or securing, and the config tried out of how many.
+    val stage: String = "",
+    val attempt: Int = 0,
+    val attempts: Int = 0,
 )
+
+// One config a connect tried, for the network memory and the panel's connection stats.
+data class AttemptResult(val at: Long, val protocol: String, val link: String, val locationId: Int?, val ok: Boolean, val ms: Long, val error: String = "")
 
 // A second of the connection: bytes per second each way, and the test page's round trip through it
 // (null: timed out; -1: none measured that second).
@@ -129,6 +146,8 @@ data class Settings(
     val lockEnabled: Boolean = false,
     val lockApps: Set<String> = emptySet(),
     val lockSites: List<String> = emptyList(),
+    // Connect results go to the panel without the account (null: not asked yet).
+    val shareStats: Boolean? = null,
 ) {
     fun toJson(): String = JSONObject()
         .put("language", language).put("theme", theme).put("protocol", protocol)
@@ -141,6 +160,7 @@ data class Settings(
         .put("lockEnabled", lockEnabled)
         .put("lockApps", JSONArray(lockApps.toList()))
         .put("lockSites", JSONArray(lockSites))
+        .put("shareStats", shareStats ?: JSONObject.NULL)
         .toString()
 
     companion object {
@@ -165,6 +185,7 @@ data class Settings(
                     lockEnabled = o.optBoolean("lockEnabled", false),
                     lockApps = strings("lockApps"),
                     lockSites = o.optJSONArray("lockSites")?.let { arr -> (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotEmpty() } } ?: emptyList(),
+                    shareStats = if (!o.has("shareStats") || o.isNull("shareStats")) null else o.optBoolean("shareStats"),
                 )
             }.getOrDefault(Settings())
         }

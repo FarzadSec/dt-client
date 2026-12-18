@@ -64,6 +64,21 @@
                 android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON"
                 android:value="true" />
         </service>
+        <!-- The Quick Settings tile (Android 7 and later). -->
+        <service
+            android:name=".vpn.DtTile"
+            android:exported="true"
+            android:icon="@drawable/ic_stat_dt"
+            android:label="DT Connect"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            tools:targetApi="n">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="true" />
+        </service>
         <!-- Skip from the lock's notification. -->
         <receiver
             android:name=".vpn.LockSkipReceiver"

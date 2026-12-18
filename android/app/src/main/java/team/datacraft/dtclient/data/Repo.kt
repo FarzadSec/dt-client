@@ -238,7 +238,7 @@ object Repo {
             return@withContext
         }
         val target = accounts.value.firstOrNull { it.id == id } ?: return@withContext
-        target.token?.let { token -> runCatching { Api.logout(Api.base(target.subLink), token, deviceId(), userAgent) } }
+        target.token?.let { token -> runCatching { Api.use(basesOf(target.subLink, target.profile)) { base -> Api.logout(base, token, deviceId(), userAgent) } } }
         saveAccounts(accounts.value.filter { it.id != id })
     }
 
@@ -250,7 +250,7 @@ object Repo {
         val token = prefs.getString("token", null)
         if (subLink == null || token == null) return@withContext "bad_session"
         try {
-            val fetched = Api.profile(Api.base(subLink), token, deviceId(), userAgent)
+            val fetched = Api.use(basesOf(subLink)) { base -> Api.profile(base, token, deviceId(), userAgent) }
             val now = System.currentTimeMillis()
             prefs.edit().putString("profile", fetched.raw).putLong("fetchedAt", now).apply()
             saveActive()
@@ -323,7 +323,7 @@ object Repo {
             .put("osVersion", info.osVersion)
             .put("appVersion", info.appVersion)
         try {
-            val id = Api.report(Api.base(subLink), token, info.deviceId, userAgent, body)
+            val id = Api.use(basesOf(subLink)) { base -> Api.report(base, token, info.deviceId, userAgent, body) }
             AppLog.i("app", "support report sent${id?.let { " (number $it)" } ?: ""}")
             id to null
         } catch (e: ApiException) {
@@ -346,7 +346,7 @@ object Repo {
     suspend fun logout(): Unit = withContext(Dispatchers.IO) {
         val subLink = prefs.getString("subLink", null)
         val token = prefs.getString("token", null)
-        if (subLink != null && token != null) runCatching { Api.logout(Api.base(subLink), token, deviceId(), userAgent) }
+        if (subLink != null && token != null) runCatching { Api.use(basesOf(subLink)) { base -> Api.logout(base, token, deviceId(), userAgent) } }
         val id = activeId()
         saveAccounts(accounts.value.filter { it.id != id })
         signOut("")
@@ -358,8 +358,14 @@ object Repo {
     fun tellPanelLeft(protocol: String, locationId: Int?, address: String?) {
         val subLink = prefs.getString("subLink", null) ?: return
         val token = prefs.getString("token", null) ?: return
-        runCatching { Api.disconnected(Api.base(subLink), token, deviceId(), userAgent, protocol, locationId, address) }
+        runCatching { Api.use(basesOf(subLink)) { base -> Api.disconnected(base, token, deviceId(), userAgent, protocol, locationId, address) } }
             .onFailure { AppLog.w("DtRepo", "telling the panel this device left failed: $it") }
+    }
+
+    // The app API of the account in use over its own address and the panel's backup addresses.
+    private fun basesOf(subLink: String, profileText: String? = prefs.getString("profile", null)): List<String> {
+        val mirrors = profileText?.let { runCatching { Profile.parse(it).apiMirrors }.getOrNull() } ?: emptyList()
+        return Api.bases(subLink, mirrors)
     }
 
     fun lastSubLink(): String = prefs.getString("subLink", "") ?: ""
@@ -386,4 +392,140 @@ object Repo {
     }
 
     @Volatile var pingedAt = 0L
+
+    // The config that last connected, per account, network and location (null: the fastest), kept as a
+    // hash of its link: the link carries the account's credentials.
+    private fun configHash(link: String): String =
+        MessageDigest.getInstance("SHA-256").digest(link.toByteArray()).joinToString("") { "%02x".format(it) }.take(24)
+
+    private fun memoryKey(network: String, locationId: Int?) = "known|${activeId()}|$network|${locationId ?: "*"}"
+
+    fun knownGood(network: String, locationId: Int?, links: List<String>): String? {
+        if (network.isEmpty()) return null
+        val hash = prefs.getString(memoryKey(network, locationId), null) ?: return null
+        return links.firstOrNull { configHash(it) == hash }
+    }
+
+    fun saveKnownGood(network: String, locationId: Int?, link: String) {
+        if (network.isEmpty()) return
+        val known = prefs.all.keys.filter { it.startsWith("known|") }
+        val edit = prefs.edit().putString(memoryKey(network, locationId), configHash(link))
+        // Forty networks are plenty; the oldest go first (the keys hold no time, so any).
+        if (known.size > 40) known.take(known.size - 40).forEach { edit.remove(it) }
+        edit.apply()
+    }
+
+    // Connect results waiting for the panel: only with the user's yes and a panel that takes them.
+    private val statsQueue = mutableListOf<JSONObject>()
+
+    fun record(attempt: AttemptResult, network: NetInfo) {
+        if (settings.value.shareStats != true || profile.value?.stats != true) return
+        val event = JSONObject().put("at", attempt.at).put("protocol", attempt.protocol).put("locationId", attempt.locationId ?: JSONObject.NULL)
+            .put("ok", attempt.ok).put("ms", attempt.ms).put("network", network.kind).put("os", "android").put("appVersion", BuildConfig.VERSION_NAME)
+        if (attempt.error.isNotEmpty()) event.put("error", attempt.error)
+        if (network.carrier.isNotEmpty()) event.put("carrier", network.carrier)
+        synchronized(statsQueue) {
+            statsQueue += event
+            while (statsQueue.size > 300) statsQueue.removeAt(0)
+        }
+    }
+
+    // Sends what is waiting (on the caller's thread); kept when the panel cannot be reached.
+    fun flushStats() {
+        val subLink = prefs.getString("subLink", null) ?: return
+        val token = prefs.getString("token", null) ?: return
+        val batch = synchronized(statsQueue) { statsQueue.take(100).also { repeat(it.size) { statsQueue.removeAt(0) } } }
+        if (batch.isEmpty()) return
+        try {
+            val stored = Api.use(basesOf(subLink)) { base -> Api.stats(base, token, deviceId(), userAgent, JSONArray(batch)) }
+            AppLog.i("app", "sent $stored connection result(s) to the panel")
+        } catch (e: ApiException) {
+            if (e.code != "stats_unsupported" && e.code != "bad_request") synchronized(statsQueue) { statsQueue.addAll(0, batch) }
+        }
+    }
+
+    fun statsWaiting(): Int = synchronized(statsQueue) { statsQueue.size }
+
+    // A newer DT Connect on the download page, as the version and its APK's permanent link.
+    val update = MutableStateFlow<Pair<String, String>?>(null)
+
+    @Volatile private var updateCheckedAt = 0L
+
+    // At most every six hours: each check is a request to GitHub.
+    suspend fun checkUpdate(): Unit = withContext(Dispatchers.IO) {
+        if (System.currentTimeMillis() - updateCheckedAt < 6 * 3_600_000L) return@withContext
+        updateCheckedAt = System.currentTimeMillis()
+        runCatching {
+            val conn = (java.net.URL("https://api.github.com/repos/DataCraft-Team/DT-Connect/releases/latest").openConnection() as java.net.HttpURLConnection).apply {
+                connectTimeout = 15_000
+                readTimeout = 15_000
+                setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("User-Agent", userAgent)
+            }
+            try {
+                if (conn.responseCode != 200) return@runCatching
+                val body = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+                if (body.optBoolean("draft") || body.optBoolean("prerelease")) return@runCatching
+                val version = body.optString("tag_name").removePrefix("v")
+                if (Versions.newer(version, BuildConfig.VERSION_NAME)) {
+                    AppLog.i("app", "a newer version is out: $version")
+                    update.value = version to "https://github.com/DataCraft-Team/DT-Connect/releases/latest/download/DT-Connect-android-universal.apk"
+                }
+            } finally {
+                conn.disconnect()
+            }
+        }
+    }
+
+    // The network check: each step on its own, so the one that fails says where the trouble is.
+    suspend fun diagnose(): List<Check> = withContext(Dispatchers.IO) {
+        val out = mutableListOf<Check>()
+        val subLink = prefs.getString("subLink", null) ?: return@withContext out
+        val token = prefs.getString("token", null) ?: return@withContext out
+        AppLog.i("app", "running the network check")
+        val web = team.datacraft.dtclient.vpn.HttpProbe(null).let { probe -> (0 until 2).firstNotNullOfOrNull { probe.once(6000) } }
+        out += Check("internet", if (web != null) "ok" else "fail", web?.let { "$it ms" } ?: "")
+        val host = runCatching { URI(Api.base(subLink)).host }.getOrNull() ?: ""
+        val ip = runCatching { java.net.InetAddress.getByName(host).hostAddress }.getOrNull()
+        out += Check("dns", if (ip != null) "ok" else "fail", ip ?: "")
+        var skew: Long? = null
+        for ((i, base) in basesOf(subLink).withIndex()) {
+            val started = System.currentTimeMillis()
+            val ok = runCatching { Api.profile(base, token, deviceId(), userAgent) }.isSuccess
+            val ms = System.currentTimeMillis() - started
+            if (ok && skew == null) skew = Api.clockSkewMs
+            val name = runCatching { URI(base).host }.getOrNull() ?: ""
+            out += Check(if (i == 0) "panel" else "mirror", if (ok) "ok" else "fail", if (ok) "$name · $ms ms" else name)
+        }
+        skew?.let { s ->
+            val off = kotlin.math.abs(s)
+            out += Check("clock", if (off > 90_000) "fail" else if (off > 30_000) "warn" else "ok", "${s / 1000} s")
+        }
+        ping()
+        val results = pings.value
+        val answered = results.values.count { it != null }
+        out += Check("servers", if (results.isEmpty()) "skip" else if (answered == 0) "fail" else if (answered * 2 < results.size) "warn" else "ok", "$answered/${results.size}")
+        AppLog.i("app", "network check: ${out.joinToString(", ") { "${it.id} ${it.state}${if (it.detail.isNotEmpty()) " (${it.detail})" else ""}" }}")
+        out
+    }
+}
+
+data class Check(val id: String, val state: String, val detail: String)
+
+// The network the phone is on, for the network memory and the connection stats.
+data class NetInfo(val key: String, val kind: String, val carrier: String)
+
+object Versions {
+    private fun parts(v: String) = v.removePrefix("v").split('.', '-').take(3).map { it.toIntOrNull() ?: 0 }
+
+    fun newer(latest: String, current: String): Boolean {
+        val a = parts(latest)
+        val b = parts(current)
+        for (i in 0 until 3) {
+            val x = a.getOrElse(i) { 0 }
+            val y = b.getOrElse(i) { 0 }
+            if (x != y) return x > y
+        }
+        return false
+    }
 }

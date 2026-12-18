@@ -69,6 +69,7 @@ class MainActivity : ComponentActivity() {
                 opened.value = opened.value + 1
                 if (Repo.signedIn.value) {
                     DtVpnService.lock(this@MainActivity)
+                    launch { Repo.checkUpdate() }
                     Repo.refresh()
                     if (System.currentTimeMillis() - Repo.pingedAt > 5 * 60_000) launch { Repo.ping() }
                 }

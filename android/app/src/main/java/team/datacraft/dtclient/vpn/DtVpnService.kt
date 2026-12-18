@@ -6,6 +6,8 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -25,6 +27,9 @@ import java.net.Proxy
 import java.net.ServerSocket
 import java.net.URL
 import team.datacraft.dtclient.data.AppLog
+import team.datacraft.dtclient.data.AttemptResult
+import team.datacraft.dtclient.data.Errors
+import team.datacraft.dtclient.data.NetInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -56,6 +61,7 @@ class DtVpnService : VpnService() {
         private const val NOTICE_CHANNEL = "notices"
         private const val OPENVPN_TIMEOUT_MS = 35_000L
         private const val TAG = "DtVpn"
+        private val RETRY_DELAYS = listOf(2, 5, 10, 20, 40)
 
         fun connect(context: Context, locationId: Int?) {
             context.startService(Intent(context, DtVpnService::class.java).setAction(ACTION_CONNECT).putExtra(EXTRA_LOCATION, locationId ?: FASTEST))
@@ -97,6 +103,15 @@ class DtVpnService : VpnService() {
     private var work: Job? = null
     private var refresher: Job? = null
     @Volatile private var xraySocksPort: Int? = null
+    // Why the last engine start failed (auth_failed, no_answer, engine_failed…), for the stats and the error.
+    @Volatile private var failure = ""
+    // The connect the user asked for, until they disconnect: a drop is tried again, up to 5 times.
+    @Volatile private var wanted: Int? = null
+    @Volatile private var wantsConnection = false
+    @Volatile private var retries = 0
+    private var retry: Job? = null
+    @Volatile private var networkAtConnect = NetInfo("", "other", "")
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -124,11 +139,15 @@ class DtVpnService : VpnService() {
         }
         if (intent?.action == ACTION_DISCONNECT) {
             AppLog.i(TAG, "disconnecting")
+            wantsConnection = false
+            retry?.cancel()
+            unwatchNetwork()
             work?.cancel()
             work = scope.launch {
                 set(Status(ConnState.Disconnecting, VpnState.status.value.locationId))
                 stopEngines()
                 set(Status(ConnState.Disconnected, VpnState.status.value.locationId))
+                runCatching { Repo.flushStats() }
                 applyLock()
             }
             return START_NOT_STICKY
@@ -141,12 +160,20 @@ class DtVpnService : VpnService() {
             else -> requested
         }
         work?.cancel()
+        retry?.cancel()
+        retries = 0
+        wanted = locationId
+        wantsConnection = true
+        watchNetwork()
         work = scope.launch { connect(locationId) }
         return START_STICKY
     }
 
     override fun onRevoke() {
         AppLog.w(TAG, "Android took the VPN away (another VPN started, or the permission was revoked)")
+        wantsConnection = false
+        retry?.cancel()
+        unwatchNetwork()
         guard.stop()
         scope.launch {
             stopEngines()
@@ -157,6 +184,7 @@ class DtVpnService : VpnService() {
 
     override fun onDestroy() {
         if (instance === this) instance = null
+        unwatchNetwork()
         guard.stop()
         monitor?.cancel()
         refresher?.cancel()
@@ -236,41 +264,67 @@ class DtVpnService : VpnService() {
             set(Status(ConnState.Disconnected, locationId, error = "no_config"))
             return
         }
-        val list = Candidates.forLocation(profile, locationId, settings.protocol, Repo.pings.value, avoid)
-        AppLog.i(TAG, "connect to ${locationId?.let { "location $it" } ?: "the fastest location"}, protocol ${settings.protocol}: ${list.size} config(s) to try")
+        Errors.planBlock(profile.account)?.let { blocked ->
+            AppLog.i(TAG, "not connecting: $blocked")
+            wantsConnection = false
+            set(Status(ConnState.Disconnected, locationId, error = blocked))
+            applyLock()
+            return
+        }
+        val network = Net.current(this)
+        networkAtConnect = network
+        val preferred = Repo.knownGood(network.key, locationId, profile.configs.map { it.link })
+        val list = Candidates.forLocation(profile, locationId, settings.protocol, Repo.pings.value, avoid, preferred)
+        AppLog.i(TAG, "connect to ${locationId?.let { "location $it" } ?: "the fastest location"}, protocol ${settings.protocol}: ${list.size} config(s) to try${if (preferred != null && list.firstOrNull()?.link == preferred) " (the one that worked on this network first)" else ""}")
         if (list.isEmpty()) {
             set(Status(ConnState.Disconnected, locationId, error = "no_config"))
             return
         }
-        set(Status(ConnState.Connecting, locationId))
+        set(Status(ConnState.Connecting, locationId, stage = "preparing", attempts = list.size))
         val dns = XrayConfig.dnsServers(settings.dns)
         Core.setAssetDir(assetDir())
+        val failures = mutableListOf<String>()
         for ((i, config) in list.withIndex()) {
             if (!scope.isActive) return
-            set(Status(ConnState.Connecting, locationId, config.locationId, config.name, config.protocol))
+            val trying = Status(ConnState.Connecting, locationId, config.locationId, config.name, config.protocol, stage = "starting", attempt = i + 1, attempts = list.size)
+            set(trying)
             AppLog.i(TAG, "(${i + 1}/${list.size}) trying ${config.protocol} \"${config.name}\" of location ${config.locationId ?: "-"}")
             val started = System.currentTimeMillis()
+            failure = ""
+            val fragment = profile.locations.any { it.id == config.locationId && it.fragment }
             val attempt = try {
-                if (config.protocol == "openvpn") startOpenVpn(config, settings) else startXray(config, settings, dns)
+                if (config.protocol == "openvpn") startOpenVpn(config, settings) else startXray(config, settings, dns, fragment) { set(trying.copy(stage = "testing")) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 AppLog.e(TAG, "failed", e)
+                failure = "engine_failed"
                 Attempt.Failed
             }
-            AppLog.i(TAG, "${if (attempt == Attempt.Started) "connected" else "did not connect"} (${System.currentTimeMillis() - started} ms)")
+            val ms = System.currentTimeMillis() - started
+            AppLog.i(TAG, "${if (attempt == Attempt.Started) "connected" else "did not connect"} ($ms ms${if (failure.isNotEmpty()) ", $failure" else ""})")
+            if (attempt != Attempt.Denied) {
+                val result = AttemptResult(started, config.protocol, config.link, config.locationId, attempt == Attempt.Started, ms, if (attempt == Attempt.Started) "" else failure.ifEmpty { "start_failed" })
+                if (result.ok) Repo.saveKnownGood(network.key, locationId, config.link)
+                Repo.record(result, network)
+            }
             when (attempt) {
-                Attempt.Failed -> continue
+                Attempt.Failed -> {
+                    failures += failure.ifEmpty { "start_failed" }
+                    continue
+                }
                 Attempt.Denied -> {
                     set(Status(ConnState.Disconnected, locationId, error = "vpn_denied"))
                     return
                 }
                 Attempt.Started -> {
+                    set(trying.copy(stage = "securing"))
                     Repo.updateSettings { it.copy(locationId = locationId) }
                     val notice = if (avoid.isNotEmpty() && config.protocol != avoid) "switched" else ""
                     val up = Status(ConnState.Connected, locationId, config.locationId, config.name, config.protocol, System.currentTimeMillis(), notice = notice)
                     connectedTo = up
                     askedLocation = locationId
+                    retries = 0
                     set(up)
                     startRefresher()
                     startMonitor(config)
@@ -279,9 +333,76 @@ class DtVpnService : VpnService() {
             }
         }
         AppLog.i(TAG, "no config connected")
-        // A chosen protocol that would not connect now: the user is told to pick another.
-        set(Status(ConnState.Disconnected, locationId, error = if (settings.protocol != "auto") "protocol_failed" else "all_failed"))
-        applyLock()
+        val notice = if ("no_answer" in failures) "no_traffic" else ""
+        set(Status(ConnState.Disconnected, locationId, error = Errors.connectError(settings.protocol, failures), notice = notice))
+        if (retries > 0) scheduleRetry(locationId) else applyLock()
+    }
+
+    // A dropped connection comes back by itself up to 5 times, 2 to 40 seconds apart; a new network
+    // tries at once (watchNetwork).
+    private fun scheduleRetry(locationId: Int?) {
+        if (!wantsConnection || retries >= RETRY_DELAYS.size) {
+            applyLock()
+            return
+        }
+        val delaySeconds = RETRY_DELAYS[retries++]
+        AppLog.i(TAG, "trying again in $delaySeconds s (try $retries of ${RETRY_DELAYS.size})")
+        retry?.cancel()
+        retry = scope.launch {
+            delay(delaySeconds * 1000L)
+            if (wantsConnection && VpnState.status.value.state == ConnState.Disconnected) {
+                work?.cancel()
+                work = scope.launch { connect(locationId) }
+            }
+        }
+    }
+
+    // On a new network a retry waiting goes at once, and a connection still up is checked a moment later
+    // (routes settle): if nothing passes through it, it is made again, the new network's own config first.
+    private fun watchNetwork() {
+        if (Build.VERSION.SDK_INT < 24 || networkCallback != null) return
+        val manager = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            private var current: Network? = null
+
+            override fun onAvailable(network: Network) {
+                val previous = current
+                current = network
+                if (previous == null || previous == network || !wantsConnection) return
+                scope.launch { onNetworkChanged() }
+            }
+        }
+        if (runCatching { manager.registerDefaultNetworkCallback(callback) }.isSuccess) networkCallback = callback
+    }
+
+    private fun unwatchNetwork() {
+        val callback = networkCallback ?: return
+        networkCallback = null
+        runCatching { (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)?.unregisterNetworkCallback(callback) }
+    }
+
+    private suspend fun onNetworkChanged() {
+        val status = VpnState.status.value
+        AppLog.i(TAG, "the network changed (${Net.current(this).kind})")
+        if (retry?.isActive == true || (status.state == ConnState.Disconnected && status.error == "connection_lost")) {
+            retry?.cancel()
+            retries = 0
+            work?.cancel()
+            work = scope.launch { connect(wanted) }
+            return
+        }
+        if (status.state != ConnState.Connected || openvpn != null) return
+        delay(3000)
+        val socks = xraySocksPort ?: return
+        if (VpnState.status.value.state != ConnState.Connected) return
+        val probe = HttpProbe(socks)
+        if ((0 until 3).any { probe.once(6000) != null }) {
+            AppLog.i(TAG, "traffic still passes after the network changed")
+            return
+        }
+        AppLog.w(TAG, "nothing passes after the network changed; connecting again")
+        work?.cancel()
+        work = scope.launch { connect(askedLocation) }
     }
 
     // While connected: a sample a second of the traffic each way (the app's own bytes: the engines run in
@@ -384,12 +505,14 @@ class DtVpnService : VpnService() {
         return HashMap(out)
     }
 
-    private fun startXray(config: Config, settings: Settings, dns: List<String>): Attempt {
+    private fun startXray(config: Config, settings: Settings, dns: List<String>, fragment: Boolean, testing: () -> Unit): Attempt {
         val outbound = XrayConfig.proxyOutboundFor(config.protocol, config.link, config.outbound)
         if (outbound == null) {
             AppLog.w(TAG, "${config.name}: no outbound to run")
+            failure = "unsupported"
             return Attempt.Failed
         }
+        if (fragment) AppLog.i(TAG, "the TLS hello goes out in pieces (TLS fragment, set on the panel)")
         val names = XrayConfig.serverNames(outbound)
         val hosts = resolve(names)
         for (name in names) AppLog.i(TAG, hosts[name]?.let { "$name is ${it.joinToString(", ")}" } ?: "$name did not resolve; Xray will try it itself")
@@ -397,19 +520,22 @@ class DtVpnService : VpnService() {
         xraySocksPort = port
         runCatching { xrayLog.delete() }
         fun run(level: String): Boolean {
-            val json = XrayConfig.build(outbound, port, settings.iranDirect, settings.adBlock, dns, hosts, level, xrayLog.absolutePath)
+            val json = XrayConfig.build(outbound, port, settings.iranDirect, settings.adBlock, dns, hosts, level, xrayLog.absolutePath, fragment)
             return runCatching { Core.start(json) }.onFailure { AppLog.w(TAG, "Xray refused the config: ${it.message}") }.isSuccess
         }
         // Tested with Xray's detailed log, which then shows only the test page's connection.
         if (!run("info")) {
             drainXrayLog()
+            failure = "engine_failed"
             return Attempt.Failed
         }
+        testing()
         val started = System.currentTimeMillis()
         val answered = probe(port)
         drainXrayLog()
         if (!answered) {
             AppLog.w(TAG, "no answer through this config (test page https://www.gstatic.com/generate_204, ${System.currentTimeMillis() - started} ms)")
+            failure = "no_answer"
             runCatching { Core.stop() }
             drainXrayLog()
             return Attempt.Failed
@@ -445,6 +571,7 @@ class DtVpnService : VpnService() {
         runCatching { File(logDir, "tunnel.log").delete() }
         if (!TProxyService.TProxyStartService(hevConfig.absolutePath, fd.fd)) {
             AppLog.w(TAG, "the packet tunnel (hev-socks5-tunnel) did not start")
+            failure = "tunnel_failed"
             stopEngines()
             return Attempt.Failed
         }
@@ -477,7 +604,7 @@ class DtVpnService : VpnService() {
                     val locationId = VpnState.status.value.locationId
                     stopEngines()
                     set(Status(ConnState.Disconnected, locationId, error = "connection_lost"))
-                    applyLock()
+                    scheduleRetry(wanted)
                 }
             }
         }
@@ -490,8 +617,14 @@ class DtVpnService : VpnService() {
                 openvpn = null
                 Attempt.Denied
             }
+            OpenVpn.Outcome.AuthFailed -> {
+                openvpn = null
+                failure = "auth_failed"
+                Attempt.Failed
+            }
             else -> {
                 openvpn = null
+                failure = "timeout"
                 Attempt.Failed
             }
         }
@@ -550,6 +683,7 @@ class DtVpnService : VpnService() {
                 val now = System.currentTimeMillis()
                 if (now - Repo.fetchedAt.value < Repo.REFRESH_MS || now - lastTry < 2 * 60_000) continue
                 lastTry = now
+                Repo.flushStats()
                 val known = Repo.profile.value?.notices?.maxOfOrNull { it.id } ?: 0
                 if (Repo.refresh() == null) {
                     Repo.profile.value?.notices?.filter { it.id > known && it.level != "info" }?.forEach { notify(it.id, it.level, it.body) }
