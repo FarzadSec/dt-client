@@ -105,6 +105,9 @@ class UiTourTest {
             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link)).setPackage(context.packageName).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             assertTrue("signed in by the link", waitFor(20_000) { Repo.signedIn.value })
             assertEquals("demo-user", Repo.lastUsername())
+            // The test build is 0.1.0, so the download page's version counts as an update: kept off the screens.
+            waitFor(10_000) { Repo.update.value != null }
+            Repo.update.value = null
             see("the home page's search", By.desc(fa("searchLocations")))
             // The panel collects connection results: the app asks once, on the home page.
             see("the question about connection results", By.text(fa("statsYes")))
@@ -139,6 +142,11 @@ class UiTourTest {
             device.findObject(By.text(fa("fastest"))).click()
             assertTrue("connected: ${VpnState.status.value}", waitFor(60_000) { VpnState.status.value.state == ConnState.Connected })
             shot("12-connected")
+            // The live panel sits under the map while connected.
+            device.swipe(device.displayWidth / 2, device.displayHeight * 3 / 4, device.displayWidth / 2, device.displayHeight / 4, 40)
+            see("the live panel", By.text(fa("livePingShort")))
+            shot("12b-connected-live")
+            device.swipe(device.displayWidth / 2, device.displayHeight / 4, device.displayWidth / 2, device.displayHeight * 3 / 4, 40)
 
             Repo.updateSettings { s -> s.copy(language = "en") }
             shot("13-connected-en")
