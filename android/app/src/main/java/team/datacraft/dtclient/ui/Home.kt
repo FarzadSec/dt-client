@@ -3,7 +3,6 @@ package team.datacraft.dtclient.ui
 import android.content.Intent
 import android.provider.Settings as AndroidSettings
 import android.widget.Toast
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -31,7 +30,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -62,6 +60,7 @@ import androidx.compose.ui.unit.sp
 import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import team.datacraft.dtclient.R
@@ -82,6 +81,9 @@ import team.datacraft.dtclient.vpn.VpnState
 @Composable
 fun HomePage(p: Profile, settings: Settings, log: List<NoticeEntry>, activity: MainActivity, onLocations: (search: Boolean) -> Unit, onTab: (String) -> Unit, onApps: () -> Unit) {
     val status by VpnState.status.collectAsState()
+    val context = LocalContext.current
+    var reporting by remember { mutableStateOf(false) }
+    val renewUrl = p.renewUrl.ifEmpty { p.supportUrl }
     Column(Modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState()).padding(horizontal = 14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Spacer(Modifier.height(2.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -92,9 +94,33 @@ fun HomePage(p: Profile, settings: Settings, log: List<NoticeEntry>, activity: M
         Banners(bannerNotices(log, settings.dismissedNotices)) { key ->
             Repo.updateSettings { s -> s.copy(dismissedNotices = s.dismissedNotices.filter { k -> log.any { it.key == k } }.toSet() + key) }
         }
+        UpdateBanner(context)
+        if (p.stats && settings.shareStats == null) StatsConsent { yes -> Repo.updateSettings { it.copy(shareStats = yes) } }
         MapCard(p, status, settings, activity, onExpand = { onLocations(false) })
+        val problem = when {
+            status.state == ConnState.Disconnected && status.error.isNotEmpty() -> status.error
+            status.state == ConnState.Connected && status.notice == "stalled" -> "stalled"
+            else -> ""
+        }
+        if (problem.isNotEmpty()) {
+            ErrorCard(problem, status.protocol, renewUrl, p.supportUrl) { action ->
+                when (action) {
+                    "retry" -> activity.connect(settings.locationId)
+                    "auto" -> {
+                        Repo.updateSettings { it.copy(protocol = "auto") }
+                        activity.connect(settings.locationId)
+                    }
+                    "location" -> onLocations(false)
+                    "diagnose", "report" -> reporting = true
+                    "renew" -> openUrl(context, renewUrl)
+                    "support" -> openUrl(context, p.supportUrl)
+                    "refresh" -> activity.lifecycleScope.launch { Repo.refresh() }
+                }
+            }
+        }
+        if (status.state == ConnState.Connected) LivePanel(status.protocol)
         Recents(p, settings, activity) { onLocations(false) }
-        PlanCard(p)
+        PlanCard(p, renewUrl)
         SectionHeader(LocalT.current("statistics"))
         WeekCard()
         SectionHeader(LocalT.current("connectionTools"))
@@ -104,6 +130,7 @@ fun HomePage(p: Profile, settings: Settings, log: List<NoticeEntry>, activity: M
         }
         Spacer(Modifier.height(12.dp))
     }
+    if (reporting) ReportSheet(p.supportUrl) { reporting = false }
 }
 
 @Composable
@@ -172,13 +199,7 @@ fun Banners(notices: List<NoticeEntry>, onClose: (String) -> Unit) {
     }
 }
 
-// The per-second state lives in these two, so the map card around them is not recomposed every second.
-@Composable
-private fun LiveChartOfConnection(modifier: Modifier) {
-    val samples by VpnState.live.collectAsState()
-    LiveChart(samples, modifier)
-}
-
+// The per-second state lives in its own composable, so the map card around it is not recomposed every second.
 @Composable
 private fun ConnectedClock(since: Long, protocol: String) {
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -212,62 +233,46 @@ private fun MapCard(p: Profile, status: Status, settings: Settings, activity: Ma
             }
         }.sortedBy { it.kind.ordinal }
     }
-    val badge by animateColorAsState(if (connected) c.securedBadge else if (busy) c.cardHigh else c.unsecuredBadge, label = "badge")
-    val ink by animateColorAsState(if (connected) c.secured else if (busy) Palette.warn else c.unsecured, label = "ink")
-    Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(c.sea)) {
+    val ink = if (connected) c.secured else if (busy) Palette.warn else c.unsecured
+    Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(26.dp)).background(c.sea)) {
         WorldMap(focus, dots, Modifier.matchParentSize())
-        Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(Color.Transparent, c.sea.copy(alpha = 0.78f), c.sea.copy(alpha = 0.96f)), startY = 80f)))
-        Column(Modifier.fillMaxWidth().padding(14.dp)) {
-            Row(verticalAlignment = Alignment.Top) {
-                if (connected) LiveChartOfConnection(Modifier.weight(1f)) else Spacer(Modifier.weight(1f).height(70.dp))
-                Spacer(Modifier.width(8.dp))
+        Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(c.sea.copy(alpha = 0.35f), c.sea.copy(alpha = 0.82f), c.sea.copy(alpha = 0.97f)))))
+        Column(Modifier.fillMaxWidth().padding(14.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                val title = when (status.state) {
+                    ConnState.Connected -> t("secured")
+                    ConnState.Connecting -> t("connecting")
+                    ConnState.Disconnecting -> t("disconnecting")
+                    else -> t("notSecured")
+                }
+                Row(Modifier.clip(RoundedCornerShape(50)).background(ink.copy(alpha = 0.14f)).padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(8.dp).clip(CircleShape).background(ink))
+                    Spacer(Modifier.width(8.dp))
+                    Text(title, color = ink, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.weight(1f))
                 CircleIconButton(R.drawable.ic_expand, t("allLocations"), size = 38.dp, background = c.background.copy(alpha = 0.7f), onClick = onExpand)
             }
-            Spacer(Modifier.height(if (connected) 12.dp else 40.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(46.dp).clip(CircleShape).background(badge), contentAlignment = Alignment.Center) {
-                    if (busy) CircularProgressIndicator(Modifier.size(46.dp), color = Palette.warn, strokeWidth = 2.5.dp)
-                    Icon(painterResource(if (connected) R.drawable.ic_shield else R.drawable.ic_shield_off), null, tint = ink, modifier = Modifier.size(22.dp))
-                }
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    val title = when (status.state) {
-                        ConnState.Connected -> t("secured")
-                        ConnState.Connecting -> t("connecting")
-                        ConnState.Disconnecting -> t("disconnecting")
-                        else -> t("notSecured")
-                    }
-                    Text(title, color = ink, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                    when {
-                        connected && status.since > 0 -> ConnectedClock(status.since, status.protocol)
-                        busy && protocolName(status.protocol).isNotEmpty() -> Text(iso(protocolName(status.protocol)), color = c.muted, fontSize = 12.sp, maxLines = 1)
-                    }
-                }
+            Spacer(Modifier.height(18.dp))
+            PowerOrb(status) {
+                if (connected || connecting) activity.disconnect() else activity.connect(settings.locationId)
             }
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(12.dp))
+            when {
+                connecting -> ConnectSteps(status)
+                connected && status.since > 0 -> ConnectedClock(status.since, status.protocol)
+                else -> Text(t("tapToConnect"), color = c.muted, fontSize = 13.sp)
+            }
+            Spacer(Modifier.height(16.dp))
             LocationChip(shown, enabled = !busy, onClick = onExpand)
             Spacer(Modifier.height(8.dp))
             ProtocolChips(p, settings) { protocol ->
                 Repo.updateSettings { it.copy(protocol = protocol) }
-                if (connected || connecting || status.error == "protocol_failed") activity.connect(settings.locationId)
-            }
-            if (status.state == ConnState.Disconnected && status.error.isNotEmpty()) {
-                Spacer(Modifier.height(8.dp))
-                Text(t.error(status.error), color = c.unsecured, fontSize = 13.sp, lineHeight = 19.sp)
-            }
-            if (connected && status.notice == "stalled") {
-                Spacer(Modifier.height(8.dp))
-                Text(t("noticeStalled", "protocol" to protocolName(status.protocol)), color = Palette.bad, fontSize = 13.sp, lineHeight = 19.sp)
+                if (connected || connecting || status.error.isNotEmpty()) activity.connect(settings.locationId)
             }
             if (connected && status.notice == "switched") {
                 Spacer(Modifier.height(8.dp))
                 Text(t("noticeSwitched", "protocol" to protocolName(status.protocol)), color = c.accent, fontSize = 13.sp, lineHeight = 19.sp)
-            }
-            Spacer(Modifier.height(12.dp))
-            when {
-                connected -> SecondaryButton(t("disconnect"), icon = R.drawable.ic_power, color = c.unsecured) { activity.disconnect() }
-                connecting -> SecondaryButton(t("cancel")) { activity.disconnect() }
-                else -> PrimaryButton(t("secureMyConnection"), enabled = !busy) { activity.connect(settings.locationId) }
             }
         }
     }
@@ -369,7 +374,7 @@ private fun PlaceCard(code: String?, title: String, subtitle: String, onClick: (
 
 // The plan's traffic as one bar: teal, amber from 80% and red from 95%.
 @Composable
-private fun PlanCard(p: Profile) {
+private fun PlanCard(p: Profile, renewUrl: String) {
     val c = LocalDt.current
     val t = LocalT.current
     val a = p.account
@@ -403,6 +408,12 @@ private fun PlanCard(p: Profile) {
         }
         if (a.deviceLimit > 0) Text("${t("devices")}: ${iso("${a.devices} / ${a.deviceLimit}")}", color = c.muted, fontSize = 12.sp)
         if (fetchedAt > 0) Text(t("updatedAgoShort", "when" to ago(t, fetchedAt)), color = c.muted, fontSize = 11.sp)
+        if (renewUrl.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            val context = LocalContext.current
+            val ending = percent != null && percent >= 80 || (a.expiryTime > 0 && a.expiryTime - System.currentTimeMillis() < 3 * 86_400_000L)
+            if (ending) PrimaryButton(t("renew")) { openUrl(context, renewUrl) } else SecondaryButton(t("renew")) { openUrl(context, renewUrl) }
+        }
     }
 }
 

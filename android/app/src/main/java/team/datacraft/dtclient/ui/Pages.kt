@@ -92,6 +92,10 @@ fun ProtectionPage(settings: Settings, activity: MainActivity, onApps: () -> Uni
             ToggleRow(R.drawable.ic_pin, t("iranDirect"), t("iranDirectHint"), settings.iranDirect) { v -> Repo.updateSettings { it.copy(iranDirect = v) } }
             HorizontalDivider(color = c.line, modifier = Modifier.padding(vertical = 4.dp))
             ToggleRow(R.drawable.ic_ban, t("adBlock"), t("adBlockHint"), settings.adBlock) { v -> Repo.updateSettings { it.copy(adBlock = v) } }
+            if (Repo.profile.collectAsState().value?.stats == true) {
+                HorizontalDivider(color = c.line, modifier = Modifier.padding(vertical = 4.dp))
+                ToggleRow(R.drawable.ic_pulse, t("shareStats"), t("shareStatsHint"), settings.shareStats == true) { v -> Repo.updateSettings { it.copy(shareStats = v) } }
+            }
         }
         DtCard(padding = 10.dp) {
             NavRow(R.drawable.ic_lock, t("killSwitch"), t("killSwitchHint")) { runCatching { context.startActivity(Intent(AndroidSettings.ACTION_VPN_SETTINGS)) } }
@@ -488,6 +492,8 @@ fun ReportSheet(supportUrl: String, onClose: () -> Unit) {
     suspend fun text(): String = withContext(Dispatchers.IO) { Repo.logText() }
     ModalBottomSheet(onDismissRequest = onClose, containerColor = c.card) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            NetworkCheck()
+            HorizontalDivider(color = c.line)
             Text(t("reportProblem"), color = c.text, fontSize = 20.sp, fontWeight = FontWeight.Bold)
             Text(t("reportHint"), color = c.muted, fontSize = 13.sp, lineHeight = 21.sp)
             OutlinedTextField(
@@ -557,6 +563,50 @@ fun ReportSheet(supportUrl: String, onClose: () -> Unit) {
 }
 
 private fun AppLogTail(text: String, max: Int): String = team.datacraft.dtclient.data.AppLog.tail(text, max)
+
+// The network check, a step at a time, with what to do about each step that failed.
+@Composable
+private fun NetworkCheck() {
+    val t = LocalT.current
+    val c = LocalDt.current
+    val scope = rememberCoroutineScope()
+    var running by remember { mutableStateOf(false) }
+    var results by remember { mutableStateOf<List<team.datacraft.dtclient.data.Check>?>(null) }
+    Text(t("networkCheck"), color = c.text, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+    Text(t("networkCheckHint"), color = c.muted, fontSize = 13.sp, lineHeight = 21.sp)
+    PrimaryButton(if (running) t("checking") else t("runCheck"), Modifier.fillMaxWidth(), enabled = !running, loading = running) {
+        running = true
+        scope.launch {
+            results = Repo.diagnose()
+            running = false
+        }
+    }
+    results?.forEach { r ->
+        val color = when (r.state) {
+            "ok" -> c.secured
+            "warn" -> Palette.warn
+            "fail" -> Palette.bad
+            else -> c.muted
+        }
+        val mark = when (r.state) {
+            "ok" -> "✓"
+            "warn" -> "!"
+            "fail" -> "✕"
+            else -> "–"
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+            Box(Modifier.size(22.dp).clip(CircleShape).background(color.copy(alpha = 0.16f)), contentAlignment = Alignment.Center) {
+                Text(mark, color = color, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(t("check.${r.id}"), color = c.text, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                if (r.state == "fail" || r.state == "warn") Text(t("checkFail.${r.id}"), color = c.muted, fontSize = 12.sp, lineHeight = 18.sp)
+            }
+            if (r.detail.isNotEmpty()) Ltr { Text(r.detail, color = c.muted, fontSize = 11.sp) }
+        }
+    }
+}
 
 @Composable
 private fun InfoLine(label: String, value: String) {

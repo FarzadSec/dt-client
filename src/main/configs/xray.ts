@@ -11,6 +11,8 @@ export interface XrayOptions {
   // info while the config is tested (only the test page goes through it then), so a failure says why;
   // warning once it carries the user's traffic, which then stays out of the log.
   logLevel?: 'info' | 'warning';
+  // The panel's TLS fragment for the location: the TLS hello leaves in pieces.
+  fragment?: boolean;
 }
 
 // Resolver Xray uses for names inside the tunnel; its own UDP leaves the tunnel by process rule.
@@ -200,9 +202,32 @@ function carryPlainOutbound(proxy: Obj, outbounds: Obj[], carrierTag = 'carrier'
   outbounds.push({ tag: carrierTag, protocol: 'freedom', settings: { redirect: target }, streamSettings: { sockopt: { domainStrategy: 'UseIPv4' } } });
 }
 
+// SNI filtering reads the server name from the TLS hello; sent in small pieces a while apart, the filter
+// does not put it together. Only TCP carries it this way, so UDP transports (QUIC, HTTP/3) are left alone.
+export function fragmentThrough(proxy: Obj, extra: Obj[], tag: string): boolean {
+  if (['hysteria', 'hysteria2', 'tuic', 'wireguard'].includes(String(proxy.protocol))) return false;
+  const stream = (isObj(proxy.streamSettings) ? proxy.streamSettings : {}) as Obj;
+  if (stream.security !== 'tls' && stream.security !== 'reality') return false;
+  if (['kcp', 'quic'].includes(String(stream.network))) return false;
+  const tls = (isObj(stream.tlsSettings) ? stream.tlsSettings : {}) as Obj;
+  if (Array.isArray(tls.alpn) && tls.alpn.includes('h3')) return false;
+  const sockopt = (isObj(stream.sockopt) ? stream.sockopt : {}) as Obj;
+  if (sockopt.dialerProxy) return false;
+  extra.push({
+    tag,
+    protocol: 'freedom',
+    settings: { fragment: { packets: 'tlshello', length: '100-200', interval: '10-20' } },
+    streamSettings: { sockopt: { tcpNoDelay: true, domainStrategy: sockopt.domainStrategy ?? 'UseIPv4' } },
+  });
+  sockopt.dialerProxy = tag;
+  stream.sockopt = sockopt;
+  proxy.streamSettings = stream;
+  return true;
+}
+
 // The proxy outbound as the app runs it: server names from the resolved hosts (never asked through the
 // tunnel), and a plain VLESS or Trojan to a public address carried by a freedom outbound (extra).
-function prepareProxy(outbound: Obj, tag: string, hosts: Record<string, string[]>, carrierTag: string): { proxy: Obj; extra: Obj[]; onlyV6: boolean } {
+function prepareProxy(outbound: Obj, tag: string, hosts: Record<string, string[]>, carrierTag: string, fragment = false): { proxy: Obj; extra: Obj[]; onlyV6: boolean } {
   const proxy = structuredClone(outbound);
   proxy.tag = tag;
   const stream = (isObj(proxy.streamSettings) ? proxy.streamSettings : {}) as Obj;
@@ -215,6 +240,7 @@ function prepareProxy(outbound: Obj, tag: string, hosts: Record<string, string[]
   const names = serverNames(outbound);
   const onlyV6 = names.some((n) => (hosts[n] ?? []).length > 0 && (hosts[n] ?? []).every((ip) => ip.includes(':')));
   if (onlyV6) sockopt.domainStrategy = 'UseIP';
+  if (fragment) fragmentThrough(proxy, extra, `${tag}-fragment`);
   return { proxy, extra, onlyV6 };
 }
 
@@ -229,12 +255,12 @@ export const delayTestUrl = 'https://www.google.com/generate_204';
 
 // One Xray for a whole delay test, as the panel's outbound test runs it: a local SOCKS port per config
 // and a rule from each port to its outbound. Xray's own lookups (WireGuard's targets) leave directly.
-export function xrayDelayConfig(items: { outbound: Obj; port: number }[], hosts: Record<string, string[]>): Obj {
+export function xrayDelayConfig(items: { outbound: Obj; port: number; fragment?: boolean }[], hosts: Record<string, string[]>): Obj {
   const inbounds: Obj[] = [];
   const outbounds: Obj[] = [{ tag: 'direct', protocol: 'freedom' }];
   const rules: Obj[] = [];
   items.forEach((item, i) => {
-    const { proxy, extra } = prepareProxy(item.outbound, `proxy-${i}`, hosts, `carrier-${i}`);
+    const { proxy, extra } = prepareProxy(item.outbound, `proxy-${i}`, hosts, `carrier-${i}`, item.fragment);
     inbounds.push({ tag: `test-${i}`, listen: '127.0.0.1', port: item.port, protocol: 'socks', settings: { auth: 'noauth', udp: false } });
     outbounds.push(proxy, ...extra);
     rules.push({ type: 'field', inboundTag: [`test-${i}`], outboundTag: `proxy-${i}` });
@@ -250,7 +276,7 @@ export function xrayDelayConfig(items: { outbound: Obj; port: number }[], hosts:
 }
 
 export function xrayConfig(outbound: Obj, opts: XrayOptions): Obj {
-  const { proxy, extra, onlyV6 } = prepareProxy(outbound, 'proxy', opts.hosts ?? {}, 'carrier');
+  const { proxy, extra, onlyV6 } = prepareProxy(outbound, 'proxy', opts.hosts ?? {}, 'carrier', opts.fragment);
 
   const rules: Obj[] = [];
   if (opts.adBlock) rules.push({ type: 'field', domain: ['geosite:category-ads-all'], outboundTag: 'block' });

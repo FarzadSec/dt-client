@@ -18,7 +18,8 @@ export async function realDelays(profile: AppProfile, paths: DelayPaths, log: Lo
     return p;
   };
   const xrayOnes = usable.filter((c) => engineOf(c) === 'xray');
-  const xray = xrayOnes.length > 0 ? xrayDelays(xrayOnes, paths, log).catch((err: unknown) => {
+  const fragmented = new Set(profile.locations.filter((l) => l.fragment === true).map((l) => l.id));
+  const xray = xrayOnes.length > 0 ? xrayDelays(xrayOnes, paths, log, {}, fragmented).catch((err: unknown) => {
     log('ping', `the delay test failed: ${err instanceof Error ? err.message : String(err)}`);
     return new Map<string, number | null>();
   }) : Promise.resolve(new Map<string, number | null>());

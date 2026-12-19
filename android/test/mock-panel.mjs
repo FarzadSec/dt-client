@@ -1,6 +1,6 @@
 // The app API of a Manifold panel, as far as the emulator tests need it: sign-in with a username,
 // the profile with one location per protocol (each config's outbound from protocol-servers.sh),
-// a Persian notice and an announcement, and sign-out. The emulator reaches it as http://10.0.2.2:2096/sub/demo.
+// a Persian notice and an announcement, connection results, and sign-out. The emulator reaches it as http://10.0.2.2:2096/sub/demo.
 // Usage: node mock-panel.mjs <dir with the outbounds of protocol-servers.sh> [port]
 import fs from 'node:fs';
 import http from 'node:http';
@@ -13,6 +13,7 @@ const token = 'test-session-token';
 const outbound = (name) => JSON.parse(fs.readFileSync(`${dir}/${name}.json`, 'utf8'));
 const linkFile = (name) => (fs.existsSync(`${dir}/${name}.link`) ? fs.readFileSync(`${dir}/${name}.link`, 'utf8').trim() : null);
 const reports = [];
+const events = [];
 const day = 86_400_000;
 
 const locations = [
@@ -33,6 +34,8 @@ function profile() {
     account: { username, enabled: true, expiryTime: now + 23 * day + 3_600_000, upload: 1_310_720_000, download: 13_958_643_712, total: 53_687_091_200, deviceLimit: 3, devices: 1 },
     title: 'DataCraft',
     supportUrl: 'https://t.me/DataCraftSupport',
+    renewUrl: 'https://t.me/DataCraftBot?start=renew',
+    stats: true,
     announce: 'سرویس شما فعال است. برای تمدید از ربات استفاده کنید.',
     locations: locations.map(({ protocol, ...l }) => l),
     configs: locations.map((l) => ({
@@ -89,6 +92,13 @@ http.createServer((req, res) => {
       return send(res, 200, { id: reports.length });
     }
     if (call === 'reports' && req.method === 'GET') return send(res, 200, reports);
+    // Connection results (asked once in the app); the test reads them back with GET.
+    if (call === 'stats' && req.method === 'POST') {
+      const batch = JSON.parse(body || '{}').events ?? [];
+      events.push(...batch);
+      return send(res, 200, { stored: batch.length });
+    }
+    if (call === 'stats' && req.method === 'GET') return send(res, 200, events);
     return send(res, 404, { error: 'not_found' });
   });
 }).listen(port, '0.0.0.0', () => console.log(`mock panel on :${port}`));

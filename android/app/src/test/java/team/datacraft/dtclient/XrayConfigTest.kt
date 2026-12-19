@@ -96,4 +96,30 @@ class XrayConfigTest {
         assertTrue(text.contains("s.example.com"))
         assertNotNull(XrayConfig.wireguardOutbound("wireguard://$priv@[2001:db8::1]:51820?publickey=$pub&address=10.0.0.2/32", null))
     }
+
+    private fun outbounds(cfg: String): List<JSONObject> {
+        val list = JSONObject(cfg).getJSONArray("outbounds")
+        return (0 until list.length()).map { list.getJSONObject(it) }
+    }
+
+    // A location with "TLS fragment" on sends its TLS hello in pieces; others, and UDP transports, never.
+    @Test
+    fun fragmentSplitsTheTlsHelloOnlyWhereAsked() {
+        val tls = JSONObject("""{"protocol":"vless","settings":{"address":"203.0.113.7","port":443,"id":"u"},"streamSettings":{"network":"tcp","security":"tls"}}""")
+        val on = outbounds(XrayConfig.build(tls, 1080, iranDirect = false, adBlock = false, dns = listOf("1.1.1.1"), fragment = true))
+        val proxy = on.first { it.getString("tag") == "proxy" }
+        assertEquals("fragment", proxy.getJSONObject("streamSettings").getJSONObject("sockopt").getString("dialerProxy"))
+        val piece = on.first { it.getString("tag") == "fragment" }.getJSONObject("settings").getJSONObject("fragment")
+        assertEquals("tlshello", piece.getString("packets"))
+
+        val off = outbounds(XrayConfig.build(tls, 1080, iranDirect = false, adBlock = false, dns = listOf("1.1.1.1")))
+        assertTrue(off.none { it.getString("tag") == "fragment" })
+
+        val quic = JSONObject("""{"protocol":"vless","settings":{"address":"203.0.113.7","port":443,"id":"u"},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"alpn":["h3"]}}}""")
+        val hy2 = JSONObject("""{"protocol":"hysteria2","settings":{"address":"203.0.113.7","port":443},"streamSettings":{"security":"tls"}}""")
+        for (ob in listOf(quic, hy2)) {
+            val cfg = outbounds(XrayConfig.delayTest(ob, fragment = true))
+            assertTrue(ob.toString(), cfg.none { it.getString("tag") == "fragment" })
+        }
+    }
 }

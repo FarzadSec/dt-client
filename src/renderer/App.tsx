@@ -2,10 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } 
 
 import { bannerNotices, noticeLog, unreadNotices } from '../shared/notices';
 import type { SignInCode } from '../shared/signin';
-import type { Activity, AppProfile, LiveSample, LockHit, PingResult, ProfileUpdate, ProtocolChoice, Settings, Status } from '../shared/types';
+import type { Activity, AppProfile, LiveSample, LockHit, PingResult, ProfileUpdate, ProtocolChoice, Settings, Status, UpdateInfo } from '../shared/types';
 import { planWarnings } from '../shared/warnings';
 import { LockDialog, PlanWarningDialog } from './components/Dialogs';
-import { BellIcon, GearIcon, GlobeIcon, HelpIcon, PinIcon, RefreshIcon, SearchIcon, UserIcon } from './components/Icons';
+import { ArrowDownIcon, BellIcon, GearIcon, GlobeIcon, HelpIcon, PinIcon, RefreshIcon, SearchIcon, UserIcon } from './components/Icons';
 import { NoticeBanners, NoticeCenter, Toast } from './components/Notices';
 import { translator } from './i18n';
 import logo from './logo.svg';
@@ -48,6 +48,7 @@ export function App() {
   // The plan's warning, shown each time the app is opened (started, or brought back from the tray).
   const [warnOpen, setWarnOpen] = useState(false);
   const [lockHit, setLockHit] = useState<LockHit | null>(null);
+  const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const systemDark = useSystemDark();
 
@@ -139,7 +140,10 @@ export function App() {
     const offSignedOut = window.dt.onSignedOut(signedOut);
     const offLive = window.dt.onLive((sample) => setLive((prev) => [...prev.slice(-119), sample]));
     const offLock = window.dt.onLockHit(setLockHit);
+    const offUpdate = window.dt.onUpdate(setUpdate);
+    void window.dt.update().then(setUpdate).catch(() => undefined);
     return () => {
+      offUpdate();
       offStatus();
       offProfile();
       offSignedOut();
@@ -235,7 +239,8 @@ export function App() {
   // A protocol picked while connected (or connecting) applies at once.
   const changeProtocol = async (protocol: ProtocolChoice) => {
     await saveSettings({ protocol });
-    if (status.state === 'connected' || status.state === 'connecting' || status.error === 'protocol_failed') setStatus(await window.dt.connect(settings.locationId));
+    // After an error the user is choosing what to try next, so the new protocol connects at once too.
+    if (status.state === 'connected' || status.state === 'connecting' || status.error || status.notice === 'stalled') setStatus(await window.dt.connect(settings.locationId));
   };
   const warnings = planWarnings(profile.account);
   const signedOutOf = (next: AppProfile | null) => {
@@ -291,6 +296,12 @@ export function App() {
           />
         </label>
         <div className="top-actions">
+          {update && (
+            <button type="button" className="update-pill" title={t('updateReady', { version: update.version })} onClick={() => void window.dt.openExternal(update.url)}>
+              <ArrowDownIcon />
+              <span>{t('updateReady', { version: update.version })}</span>
+            </button>
+          )}
           <button
             type="button"
             className={refreshing ? 'round-btn spinning' : 'round-btn'}
@@ -344,6 +355,8 @@ export function App() {
             onProtocol={(p) => void changeProtocol(p)}
             onAllLocations={() => setPage('locations')}
             onOpenSettings={openSettings}
+            onRefresh={() => void refreshNow(true)}
+            onShareStats={(shareStats) => void saveSettings({ shareStats })}
           />
         )}
         {page === 'locations' && (
@@ -376,7 +389,7 @@ export function App() {
         )}
       </main>
       {toast && <Toast text={toast.text} kind={toast.kind} />}
-      {warnOpen && warnings.length > 0 && !lockHit && <PlanWarningDialog t={t} warnings={warnings} supportUrl={profile.supportUrl} onClose={() => setWarnOpen(false)} />}
+      {warnOpen && warnings.length > 0 && !lockHit && <PlanWarningDialog t={t} warnings={warnings} supportUrl={profile.renewUrl || profile.supportUrl} onClose={() => setWarnOpen(false)} />}
       {lockHit && (
         <LockDialog
           t={t}

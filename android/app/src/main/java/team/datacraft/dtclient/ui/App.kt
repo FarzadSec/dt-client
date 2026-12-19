@@ -157,12 +157,13 @@ private fun MainScreen(activity: MainActivity) {
     val warnings = remember(p.account) { planWarnings(p.account) }
     val context = androidx.compose.ui.platform.LocalContext.current
     if (warnings.isNotEmpty() && warnedAt != opened && opened > 0) {
+        val renewUrl = p.renewUrl.ifEmpty { p.supportUrl }
         PlanWarningDialog(
             warnings,
-            p.supportUrl,
+            renewUrl,
             onRenew = {
                 warnedAt = opened
-                runCatching { context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(p.supportUrl))) }
+                openUrl(context, renewUrl)
             },
             onClose = { warnedAt = opened },
         )

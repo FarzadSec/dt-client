@@ -49,6 +49,13 @@ class UiTourTest {
         shell("screencap -p /data/local/tmp/screens/$name.png")
     }
 
+    private fun statsAtPanel(panel: String): List<org.json.JSONObject> = runCatching {
+        val conn = java.net.URL("$panel/app/v1/stats").openConnection() as java.net.HttpURLConnection
+        conn.setRequestProperty("Authorization", "Bearer test-session-token")
+        val list = org.json.JSONArray(conn.inputStream.bufferedReader().use { it.readText() })
+        (0 until list.length()).map { list.getJSONObject(it) }
+    }.getOrDefault(emptyList())
+
     private fun waitFor(ms: Long, done: () -> Boolean): Boolean {
         val end = System.currentTimeMillis() + ms
         while (System.currentTimeMillis() < end) {
@@ -98,7 +105,14 @@ class UiTourTest {
             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link)).setPackage(context.packageName).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             assertTrue("signed in by the link", waitFor(20_000) { Repo.signedIn.value })
             assertEquals("demo-user", Repo.lastUsername())
+            // The test build is 0.1.0, so the download page's version counts as an update: kept off the screens.
+            waitFor(10_000) { Repo.update.value != null }
+            Repo.update.value = null
             see("the home page's search", By.desc(fa("searchLocations")))
+            // The panel collects connection results: the app asks once, on the home page.
+            see("the question about connection results", By.text(fa("statsYes")))
+            device.findObject(By.text(fa("statsYes"))).click()
+            assertTrue("results shared", waitFor(5000) { Repo.settings.value.shareStats == true })
             shot("03-home")
             device.swipe(device.displayWidth / 2, device.displayHeight * 3 / 4, device.displayWidth / 2, device.displayHeight / 4, 40)
             shot("04-home-plan")
@@ -128,6 +142,12 @@ class UiTourTest {
             device.findObject(By.text(fa("fastest"))).click()
             assertTrue("connected: ${VpnState.status.value}", waitFor(60_000) { VpnState.status.value.state == ConnState.Connected })
             shot("12-connected")
+            // The live panel sits under the map while connected; a few answered pings draw its curve.
+            waitFor(25_000) { VpnState.live.value.count { (it.ms ?: -1) > 0 } >= 5 }
+            device.swipe(device.displayWidth / 2, device.displayHeight * 3 / 4, device.displayWidth / 2, device.displayHeight / 4, 40)
+            see("the live panel", By.text(fa("livePingShort")))
+            shot("12b-connected-live")
+            device.swipe(device.displayWidth / 2, device.displayHeight / 4, device.displayWidth / 2, device.displayHeight * 3 / 4, 40)
 
             Repo.updateSettings { s -> s.copy(language = "en") }
             shot("13-connected-en")
@@ -136,6 +156,9 @@ class UiTourTest {
             DtVpnService.disconnect(context)
             assertTrue("disconnected: ${VpnState.status.value}", waitFor(15_000) { VpnState.status.value.state == ConnState.Disconnected })
             shot("15-disconnected-light")
+            // The attempt that connected reached the panel when the app disconnected.
+            val arrived = waitFor(15_000) { statsAtPanel(panel).any { it.optBoolean("ok") && it.optString("os") == "android" } }
+            assertTrue("connection results at the panel: ${statsAtPanel(panel)}", arrived)
             Repo.updateSettings { Settings() }
         }
     }

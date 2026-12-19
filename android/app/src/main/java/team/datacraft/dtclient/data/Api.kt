@@ -4,7 +4,9 @@ import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.GZIPOutputStream
+import org.json.JSONArray
 import org.json.JSONObject
 
 // code is the panel's error code (bad_login, device_limit, ...) or network / bad_response.
@@ -13,6 +15,53 @@ class ApiException(val code: String, val status: Int = 0) : Exception(code)
 data class DeviceInfo(val deviceId: String, val deviceName: String, val os: String, val osVersion: String, val appVersion: String)
 
 object Api {
+    @Volatile var clockSkewMs: Long? = null
+
+    // The subscription's app API on its own address, then on the panel's backup addresses (the
+    // profile's apiMirrors), six at most.
+    fun bases(subLink: String, mirrors: List<String>): List<String> {
+        val out = mutableListOf(base(subLink))
+        for (mirror in mirrors) runCatching { base(mirror) }.getOrNull()?.let { if (it !in out) out += it }
+        return out.take(6)
+    }
+
+    // A block page, a dead address or a server error: the same request may get through elsewhere. The
+    // panel's own answers (bad_session, device_limit…) are the same on every address.
+    private fun triesElsewhere(e: ApiException) = e.code == "network" || e.code == "bad_response" || e.code == "not_found" || e.status >= 500
+
+    // The address that last answered for each subscription, tried first the next time.
+    private val lastAnswered = ConcurrentHashMap<String, String>()
+
+    fun <T> use(bases: List<String>, request: (String) -> T): T {
+        val first = bases.first()
+        val last = lastAnswered[first]
+        val order = if (last != null && last in bases) listOf(last) + bases.filter { it != last } else bases
+        var failure = ApiException("network")
+        for (b in order) {
+            try {
+                val answer = request(b)
+                lastAnswered[first] = b
+                return answer
+            } catch (e: ApiException) {
+                failure = e
+                if (!triesElsewhere(e)) throw e
+                AppLog.w("DtApi", "${runCatching { URI(b).host }.getOrNull()}: ${e.code}; trying the next address")
+            }
+        }
+        throw failure
+    }
+
+    // POST /stats (Manifold 0.27+): a batch of connect results. A panel without them answers 404/405 or
+    // stats_off, which is stats_unsupported here.
+    fun stats(base: String, token: String, deviceId: String, userAgent: String, events: JSONArray): Int {
+        try {
+            return call("$base/stats", "POST", userAgent, mapOf("Authorization" to "Bearer $token", "X-HWID" to deviceId), JSONObject().put("events", events).toString(), timeoutMs = 20_000).optInt("stored")
+        } catch (e: ApiException) {
+            if (e.status == 404 || e.status == 405 || e.status == 501 || e.code == "stats_off") throw ApiException("stats_unsupported", e.status)
+            throw e
+        }
+    }
+
     // The app API answers under the subscription link itself, on any of its paths.
     fun base(subLink: String): String {
         val uri = runCatching { URI(subLink.trim()) }.getOrNull() ?: throw ApiException("bad_link")
@@ -50,6 +99,8 @@ object Api {
                 AppLog.w("DtApi", "$method ${url.substringAfterLast('/')}: $e")
                 throw ApiException("network")
             }
+            // The panel's clock against the phone's: a big gap breaks VMess and TLS (the network check).
+            if (conn.date > 0) clockSkewMs = System.currentTimeMillis() - conn.date
             val stream = if (status in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
             val json = runCatching { JSONObject(text) }.getOrNull()

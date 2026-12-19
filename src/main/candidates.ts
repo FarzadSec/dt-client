@@ -34,6 +34,8 @@ export function candidates(
   latency: Map<string, number | null> = new Map(),
   // A protocol that just stopped passing traffic: tried last.
   avoid?: string,
+  // The link that last connected on this network: tried first.
+  preferred?: string,
 ): Candidate[] {
   const out: Candidate[] = [];
   for (const config of profile.configs) {
@@ -44,7 +46,8 @@ export function candidates(
   }
   const ms = (c: Candidate) => latency.get(c.config.link) ?? Number.POSITIVE_INFINITY;
   const avoided = (c: Candidate) => (avoid && c.config.protocol === avoid ? 1 : 0);
-  return out.sort((a, b) => avoided(a) - avoided(b) || rank(a.config, a.engine) - rank(b.config, b.engine) || ms(a) - ms(b));
+  const known = (c: Candidate) => (preferred && c.config.link === preferred ? 0 : 1);
+  return out.sort((a, b) => avoided(a) - avoided(b) || known(a) - known(b) || rank(a.config, a.engine) - rank(b.config, b.engine) || ms(a) - ms(b));
 }
 
 export function serverAddress(config: AppConfig): { host: string; port: number } | null {

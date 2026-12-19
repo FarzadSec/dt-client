@@ -11,14 +11,21 @@ import { osOf } from '../shared/platform';
 import { linkSecrets, redact } from '../shared/redact';
 import { planWarnings, warningKey } from '../shared/warnings';
 import { parseSignIn, signInScheme, type SignInCode } from '../shared/signin';
-import type { AppProfile, LiveSample, LockHit, PingResult, ProfileUpdate, Settings, SplitApp, Status } from '../shared/types';
-import { ApiError, AppApi, subscriptionAccounts } from './api';
+import type { AppProfile, AttemptResult, DiagnosticResult, LiveSample, LockHit, PingResult, ProfileUpdate, Settings, SplitApp, Status, UpdateInfo } from '../shared/types';
+import { ApiError, AppApi, apiBases, PanelApi, subscriptionAccounts } from './api';
 import { serverAddress } from './candidates';
+import { Connector } from './connector';
+import { diagnose } from './diagnose';
 import { Guard } from './guard';
+import { googleTest, HttpProbe } from './httpProbe';
 import { appApiBase, LinkError } from './link';
+import { NetworkWatcher, type NetworkInfo } from './network';
+import { StatsQueue } from './stats';
+import { checkUpdate } from './update';
 import { windowsKit } from './os/windows';
 import { SessionLog, tail } from './log';
 import { realDelays, wireguardLocations } from './pinger';
+import { readClientKey } from '../helper/clientKeys';
 import { RemoteVpn } from './remoteVpn';
 import { accountId, Store } from './store';
 import { setAutostart } from './system/autostart';
@@ -78,7 +85,10 @@ let ready = false;
 let profileCache: AppProfile | null = null;
 let lastStatus: Status = { state: 'disconnected' };
 let bookedUntil = 0;
-let reconnectAttempts = 0;
+let connector: Connector;
+let networkWatcher: NetworkWatcher;
+let stats: StatsQueue;
+let lastUpdate: UpdateInfo | null = null;
 // The connection the device was on until it left 'connected', for the panel (tellPanelLeft).
 let leaving: { protocol: string; locationId: number | null; address?: string } | null = null;
 let panelTold: Promise<void> = Promise.resolve();
@@ -111,6 +121,11 @@ function handle<A extends unknown[], T>(channel: string, fn: (...args: A) => Pro
       return { ok: false, code };
     }
   });
+}
+
+// The app API of the account in use, over its own address and the panel's backup addresses.
+function panelApi(session: { subLink: string }, profile: AppProfile | null = profileCache ?? store.profile()): PanelApi {
+  return new PanelApi(apiBases(session.subLink, profile?.apiMirrors ?? []), userAgent);
 }
 
 async function device() {
@@ -146,7 +161,7 @@ async function login(subLink: string, username?: string): Promise<AppProfile> {
       sessionLog.secret(token);
       const profile = await api.profile(token, info.deviceId);
       log('app', `signed in: ${profileSummary(profile)}`);
-      if (store.session()?.id !== accountId(link, name)) await vpn.disconnect();
+      if (store.session()?.id !== accountId(link, name)) await connector.disconnect();
       store.saveSession(link, name, token);
       store.saveProfile(profile);
       profileCache = profile;
@@ -167,7 +182,7 @@ async function switchAccount(id: string): Promise<AppProfile | null> {
   if (store.session()?.id === id) return refreshProfile(false);
   const target = store.account(id);
   if (!target) return null;
-  await vpn.disconnect();
+  await connector.disconnect();
   if (!target.token) return login(target.subLink, target.username);
   store.setActive(id);
   sessionLog.secret(...linkSecrets(target.subLink), target.token);
@@ -183,7 +198,8 @@ async function removeAccount(id: string): Promise<AppProfile | null> {
   const target = store.account(id);
   if (target?.token) {
     const info = await device();
-    await new AppApi(appApiBase(target.subLink), userAgent).logout(target.token, info.deviceId).catch(() => undefined);
+    const token = target.token;
+    await panelApi(target, null).use((api) => api.logout(token, info.deviceId)).catch(() => undefined);
   }
   store.removeAccount(id);
   return profileCache;
@@ -197,7 +213,7 @@ async function fetchProfile(): Promise<ProfileUpdate | null> {
   if (!session) return null;
   const info = await device();
   try {
-    profileCache = await new AppApi(appApiBase(session.subLink), userAgent).profile(session.token, info.deviceId);
+    profileCache = await panelApi(session).use((api) => api.profile(session.token, info.deviceId));
     store.saveProfile(profileCache);
     if (Date.now() - fetchedAt > 60_000) log('app', `profile: ${profileSummary(profileCache)}`);
     fetchedAt = Date.now();
@@ -286,11 +302,11 @@ function announceNew(profile: AppProfile, knownBefore: number): void {
 
 // Signs out of the account in use; another signed-in account, if there is one, takes its place.
 async function logout(): Promise<AppProfile | null> {
-  await vpn.disconnect();
+  await connector.disconnect();
   const session = store.session();
   if (session) {
     const info = await device();
-    await new AppApi(appApiBase(session.subLink), userAgent).logout(session.token, info.deviceId).catch(() => undefined);
+    await panelApi(session).use((api) => api.logout(session.token, info.deviceId)).catch(() => undefined);
     store.removeAccount(session.id);
   }
   profileCache = null;
@@ -322,15 +338,82 @@ function ping(): Promise<PingResult[]> {
   return pinging;
 }
 
-async function connect(locationId: number | null): Promise<Status> {
-  const profile = await refreshProfile(true).catch(() => profileCache ?? store.profile());
-  if (!profile) return vpn.status();
-  store.saveSettings({ locationId });
-  // The fastest location by the last test, when it is recent; a new one otherwise.
+// The fastest location by the last test, when it is recent; a new one otherwise.
+async function latencyForFastest(): Promise<Map<string, number | null>> {
   const recent = Date.now() - lastPings.at < 5 * 60_000 ? lastPings.results : null;
-  const latency = locationId === null ? new Map((recent ?? (await ping())).map((p) => [p.link, p.ms])) : undefined;
-  if (latency) log('app', `ping before choosing the fastest: ${[...latency.values()].filter((ms) => ms !== null).length}/${latency.size} servers answered`);
-  return vpn.connect(profile, store.settings(), locationId, latency);
+  const latency = new Map((recent ?? (await ping())).map((p) => [p.link, p.ms]));
+  log('app', `ping before choosing the fastest: ${[...latency.values()].filter((ms) => ms !== null).length}/${latency.size} servers answered`);
+  return latency;
+}
+
+function connect(locationId: number | null): Promise<Status> {
+  return connector.connect(locationId);
+}
+
+// Google's empty page through the routes the system has now (the tunnel's, when connected).
+async function pageAnswers(tries = 2): Promise<number | null> {
+  const probe = new HttpProbe(googleTest, null, false, null);
+  try {
+    for (let i = 0; i < tries; i++) {
+      const r = await probe.measure(6000);
+      if (r.ok) return r.ms;
+    }
+    return null;
+  } finally {
+    probe.close();
+  }
+}
+
+// A connect result for the panel's connection stats: only with the user's yes and a panel that takes them.
+function recordAttempt(attempt: AttemptResult, network: NetworkInfo): void {
+  const profile = profileCache ?? store.profile();
+  if (store.settings().shareStats !== true || !profile?.stats) return;
+  stats.add({ at: attempt.at, protocol: attempt.protocol, locationId: attempt.locationId, ok: attempt.ok, ms: attempt.ms, error: attempt.error, network: network.kind, os: system, appVersion: app.getVersion() });
+  if (stats.size >= 20) void stats.flush();
+}
+
+async function sendStats(batch: Parameters<AppApi['stats']>[2]): Promise<void> {
+  const session = store.session();
+  if (!session) throw new ApiError('bad_session', 401);
+  const info = await device();
+  const stored = await panelApi(session).use((api) => api.stats(session.token, info.deviceId, batch));
+  log('app', `sent ${stored} connection result(s) to the panel`);
+}
+
+async function runDiagnostics(): Promise<DiagnosticResult[]> {
+  const session = store.session();
+  if (!session) return [];
+  const info = await device();
+  const profile = profileCache ?? store.profile();
+  const helper = vpn instanceof RemoteVpn ? vpn : null;
+  log('app', 'running the network check');
+  const results = await diagnose({
+    internet: () => pageAnswers(),
+    panelHost: new URL(appApiBase(session.subLink)).hostname,
+    addresses: apiBases(session.subLink, profile?.apiMirrors ?? []).map((base) => new AppApi(base, userAgent)),
+    fetchProfile: async (api) => void (await api.profile(session.token, info.deviceId)),
+    service: helper ? () => helper.reachable() : undefined,
+    pings: () => ping(),
+    tunnel: lastStatus.state === 'connected' ? async () => (await pageAnswers()) !== null : undefined,
+  });
+  log('app', `network check: ${results.map((r) => `${r.id} ${r.state}${r.detail ? ` (${r.detail})` : ''}`).join(', ')}`);
+  return results;
+}
+
+let updateChecked = 0;
+async function updateCheck(): Promise<UpdateInfo | null> {
+  if (Date.now() - updateChecked < 60 * 60_000) return lastUpdate;
+  updateChecked = Date.now();
+  try {
+    lastUpdate = await checkUpdate(app.getVersion(), system, userAgent);
+    if (lastUpdate) {
+      log('app', `a newer version is out: ${lastUpdate.version}`);
+      window?.webContents.send('update', lastUpdate);
+    }
+  } catch {
+    // Checked again later.
+  }
+  return lastUpdate;
 }
 
 // What support needs to read a log: the app, the system, the settings, the account's configs and the state.
@@ -381,7 +464,7 @@ async function sendReport(message: string): Promise<{ id: string | null }> {
   const info = await device();
   const text = tail(await logText(), 2_000_000);
   log('app', 'sending a support report');
-  const id = await new AppApi(appApiBase(session.subLink), userAgent).report(session.token, { message: String(message ?? '').slice(0, 4000), log: text, ...info });
+  const id = await panelApi(session).use((api) => api.report(session.token, { message: String(message ?? '').slice(0, 4000), log: text, ...info }));
   log('app', `support report sent${id ? ` (number ${id})` : ''}`);
   return { id };
 }
@@ -482,8 +565,8 @@ async function tellPanelLeft(left: { protocol: string; locationId: number | null
   const session = store.session();
   if (!session) return;
   const info = await device();
-  await new AppApi(appApiBase(session.subLink), userAgent)
-    .disconnected(session.token, info.deviceId, left)
+  await panelApi(session)
+    .use((api) => api.disconnected(session.token, info.deviceId, left))
     .catch((err: unknown) => log('app', `telling the panel this device left failed: ${codeOf(err)}`));
 }
 
@@ -502,12 +585,12 @@ function onStatus(status: Status): void {
   }
   bookActivity();
   lastStatus = status;
+  if (system === 'windows') sessionLog.tag = status.state === 'disconnected' ? '' : (status.session ?? sessionLog.tag);
   if (status.state === 'connecting') guard.connecting();
   guard.vpn(status.state === 'connected' || status.blocking === true);
   if (status.state === 'connected' && previous.state !== 'connected') liveHistory = [];
   const text = notices[store.settings().language];
   if (status.state === 'connected' && previous.state !== 'connected') {
-    reconnectAttempts = 0;
     bookedUntil = status.since ?? Date.now();
     const used = status.serverId ?? status.locationId;
     if (typeof used === 'number') {
@@ -518,11 +601,6 @@ function onStatus(status: Status): void {
   }
   if (status.state === 'disconnected' && previous.state === 'connected') {
     notify(status.error === 'connection_lost' ? text.lost : text.disconnected, previous.configName ?? '');
-  }
-  // A dropped connection comes back by itself up to three times, a few seconds apart.
-  if (status.error === 'connection_lost' && store.settings().autoReconnect && reconnectAttempts < 3) {
-    reconnectAttempts++;
-    setTimeout(() => void connect(status.locationId ?? null), 2000 * reconnectAttempts);
   }
   window?.webContents.send('status', status);
   updateTray(status);
@@ -546,7 +624,7 @@ function updateTray(status: Status): void {
     Menu.buildFromTemplate([
       { label: 'Open DT Connect', click: showWindow },
       connected || status.blocking
-        ? { label: 'Disconnect', click: () => void vpn.disconnect() }
+        ? { label: 'Disconnect', click: () => void connector.disconnect() }
         : { label: 'Connect', click: () => void connect(store.settings().locationId) },
       { type: 'separator' },
       { label: 'Quit', click: () => app.quit() },
@@ -617,7 +695,8 @@ app.whenReady().then(async () => {
   if (system === 'windows') {
     vpn = new Vpn({ bin: binDir, work: path.join(app.getPath('userData'), 'run') }, windowsKit, log);
   } else {
-    const remote = new RemoteVpn(helperSocket[system], system === 'macos' ? 'helper_unreachable_macos' : 'helper_unreachable');
+    const helperOs = system;
+    const remote = new RemoteVpn(helperSocket[helperOs], helperOs === 'macos' ? 'helper_unreachable_macos' : 'helper_unreachable', () => readClientKey(helperOs));
     vpn = remote;
     void remote.sync();
   }
@@ -645,7 +724,9 @@ app.whenReady().then(async () => {
   handle('settings', () => store.settings());
   handle('saveSettings', saveSettings);
   handle('connect', connect);
-  handle('disconnect', () => vpn.disconnect());
+  handle('disconnect', () => connector.disconnect());
+  handle('diagnose', runDiagnostics);
+  handle('update', updateCheck);
   handle('status', () => vpn.status());
   handle('ping', ping);
   handle('activity', () => store.activity());
@@ -674,7 +755,34 @@ app.whenReady().then(async () => {
     onHit: onLockHit,
   });
   guard.update(store.settings());
+  connector = new Connector({
+    vpn,
+    profile: () => refreshProfile(true).catch(() => profileCache ?? store.profile()),
+    settings: () => store.settings(),
+    saveLocation: (locationId) => void store.saveSettings({ locationId }),
+    latency: latencyForFastest,
+    network: () => networkWatcher.current(),
+    knownGood: (network, locationId, links) => {
+      const id = store.session()?.id;
+      return id ? store.knownGood(id, network, locationId, links) : null;
+    },
+    saveKnownGood: (network, locationId, link) => {
+      const id = store.session()?.id;
+      if (id) store.saveKnownGood(id, network, locationId, link);
+    },
+    tunnelWorks: async () => (await pageAnswers(3)) !== null,
+    record: recordAttempt,
+    log,
+  });
+  connector.on('status', onStatus);
   vpn.on('status', onStatus);
+  networkWatcher = new NetworkWatcher();
+  networkWatcher.on('change', (now: NetworkInfo) => void connector.onNetworkChange(now));
+  networkWatcher.start();
+  stats = new StatsQueue(sendStats);
+  setInterval(() => void stats.flush(), 5 * 60_000);
+  setTimeout(() => void updateCheck(), 20_000);
+  setInterval(() => void updateCheck(), 6 * 60 * 60_000);
   vpn.on('live', (sample: LiveSample) => {
     liveHistory.push(sample);
     if (liveHistory.length > 120) liveHistory = liveHistory.slice(-120);
@@ -689,7 +797,11 @@ app.whenReady().then(async () => {
   setInterval(() => {
     if (refreshDue()) void backgroundRefresh();
   }, 30_000);
-  powerMonitor.on('resume', () => setTimeout(() => void backgroundRefresh(), 15_000));
+  powerMonitor.on('resume', () => {
+    setTimeout(() => void backgroundRefresh(), 15_000);
+    // The network may be another one after a sleep; the watcher's next look decides.
+    networkWatcher.check();
+  });
   powerMonitor.on('unlock-screen', () => {
     if (Date.now() - fetchedAt > 60_000) void backgroundRefresh();
   });
@@ -713,9 +825,10 @@ app.on('before-quit', (event) => {
   event.preventDefault();
   quitting = true;
   bookActivity();
-  void vpn
+  networkWatcher?.stop();
+  void connector
     .disconnect()
-    .then(() => Promise.all([guard.close().catch(() => undefined), Promise.race([panelTold, new Promise((r) => setTimeout(r, 5000))])]))
+    .then(() => Promise.all([guard.close().catch(() => undefined), stats.flush().catch(() => undefined), Promise.race([panelTold, new Promise((r) => setTimeout(r, 5000))])]))
     .finally(() => app.exit(0));
 });
 

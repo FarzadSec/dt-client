@@ -164,9 +164,32 @@ object XrayConfig {
         )
     }
 
+    // SNI filtering reads the server name from the TLS hello; sent in small pieces a while apart, the
+    // filter does not put it together. TCP only, so UDP transports (QUIC, HTTP/3) are left alone.
+    fun fragmentThrough(proxy: JSONObject, extra: JSONArray, tag: String = "fragment"): Boolean {
+        if (proxy.optString("protocol") in setOf("hysteria", "hysteria2", "tuic", "wireguard")) return false
+        val stream = proxy.optJSONObject("streamSettings") ?: return false
+        val security = stream.optString("security")
+        if (security != "tls" && security != "reality") return false
+        if (stream.optString("network") in setOf("kcp", "quic")) return false
+        val alpn = stream.optJSONObject("tlsSettings")?.optJSONArray("alpn")
+        if (alpn != null && (0 until alpn.length()).any { alpn.optString(it) == "h3" }) return false
+        val sockopt = stream.optJSONObject("sockopt") ?: JSONObject()
+        if (sockopt.optString("dialerProxy").isNotEmpty()) return false
+        extra.put(
+            JSONObject().put("tag", tag).put("protocol", "freedom")
+                .put("settings", JSONObject().put("fragment", JSONObject().put("packets", "tlshello").put("length", "100-200").put("interval", "10-20")))
+                .put("streamSettings", JSONObject().put("sockopt", JSONObject().put("tcpNoDelay", true).put("domainStrategy", sockopt.optString("domainStrategy", "UseIPv4")))),
+        )
+        sockopt.put("dialerProxy", tag)
+        stream.put("sockopt", sockopt)
+        proxy.put("streamSettings", stream)
+        return true
+    }
+
     // The delay test's own Xray: the outbound as the connection runs it, first, so it carries what is
     // dialled through the instance; Xray's own lookups (WireGuard's targets) go through it too.
-    fun delayTest(outbound: JSONObject, hosts: Map<String, List<String>> = emptyMap()): String {
+    fun delayTest(outbound: JSONObject, hosts: Map<String, List<String>> = emptyMap(), fragment: Boolean = false): String {
         val proxy = JSONObject(outbound.toString()).put("tag", "proxy")
         val stream = proxy.optJSONObject("streamSettings") ?: JSONObject()
         val sockopt = stream.optJSONObject("sockopt") ?: JSONObject()
@@ -176,6 +199,7 @@ object XrayConfig {
         proxy.put("streamSettings", stream)
         val extra = JSONArray()
         carryPlain(proxy, extra)
+        if (fragment) fragmentThrough(proxy, extra)
         val dnsConfig = JSONObject().put("servers", JSONArray(defaultDns)).put("queryStrategy", if (onlyV6) "UseIP" else "UseIPv4")
         if (hosts.isNotEmpty()) {
             val h = JSONObject()
@@ -201,6 +225,7 @@ object XrayConfig {
         hosts: Map<String, List<String>> = emptyMap(),
         logLevel: String = "warning",
         logFile: String? = null,
+        fragment: Boolean = false,
     ): String {
         val proxy = JSONObject(outbound.toString()).put("tag", "proxy")
         val stream = proxy.optJSONObject("streamSettings") ?: JSONObject()
@@ -212,6 +237,7 @@ object XrayConfig {
         proxy.put("streamSettings", stream)
         val extra = JSONArray()
         carryPlain(proxy, extra)
+        if (fragment) fragmentThrough(proxy, extra)
 
         val rules = JSONArray()
         if (adBlock) rules.put(JSONObject().put("type", "field").put("domain", JSONArray().put("geosite:category-ads-all")).put("outboundTag", "block"))

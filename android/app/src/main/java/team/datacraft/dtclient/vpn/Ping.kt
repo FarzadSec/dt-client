@@ -43,7 +43,8 @@ object Ping {
                     } else {
                         gate.withPermit {
                             val hosts = XrayConfig.serverNames(outbound).associateWith { resolve(it) }.filterValues { it.isNotEmpty() }
-                            val json = XrayConfig.delayTest(outbound, hosts)
+                            val fragment = profile.locations.any { it.id == config.locationId && it.fragment }
+                            val json = XrayConfig.delayTest(outbound, hosts, fragment)
                             withTimeoutOrNull(25_000) {
                                 runCatching { Core.measureDelay(json, TEST_URL, 10_000L) }.getOrDefault(-1L)
                             }?.takeIf { it > 0 }?.toInt()

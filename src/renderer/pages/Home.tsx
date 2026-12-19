@@ -2,11 +2,12 @@ import { useEffect, useMemo, useState } from 'react';
 
 import { lastDays } from '../../shared/activity';
 import { engineOf, usableLocationIds } from '../../shared/engines';
-import type { Activity, AppAccount, AppLocation, AppProfile, Language, LiveSample, PingResult, ProtocolChoice, Settings, Status } from '../../shared/types';
+import { errorInfo, type ErrorAction } from '../../shared/errors';
+import type { Activity, AppLocation, AppProfile, ConnectStage, Language, LiveSample, PingResult, ProtocolChoice, Settings, Status } from '../../shared/types';
 import { usageOf } from '../../shared/usage';
 import { Flag } from '../components/Flag';
-import { ArrowDownIcon, ArrowUpIcon, ChevronIcon, NextIcon, ShieldIcon } from '../components/Icons';
-import { LiveChart } from '../components/LiveChart';
+import { AlertIcon, ArrowDownIcon, ArrowUpIcon, ChartIcon, ChevronIcon, NextIcon, PowerIcon, ShieldIcon } from '../components/Icons';
+import { LivePanel } from '../components/LivePanel';
 import { WorldMap, type MapMarker } from '../components/WorldMap';
 import { bytes, clock, daysLeft, spent } from '../format';
 import { countryPoint } from '../geo/geo';
@@ -29,6 +30,8 @@ interface Props {
   onProtocol: (protocol: ProtocolChoice) => void;
   onAllLocations: () => void;
   onOpenSettings: (section: Section) => void;
+  onRefresh: () => void;
+  onShareStats: (yes: boolean) => void;
 }
 
 const protocolNames: Record<string, string> = { xray: 'V2Ray', wireguard: 'WireGuard', openvpn: 'OpenVPN', l2tp: 'L2TP' };
@@ -76,6 +79,43 @@ function useNow(active: boolean): number {
   return now;
 }
 
+const stageOrder: ConnectStage[] = ['preparing', 'starting', 'testing', 'securing'];
+
+// The connect button: a ring when off, a ring that runs while connecting, filled and glowing when on.
+function PowerOrb({ t, state, blocking, onClick }: { t: Translate; state: Status['state']; blocking?: boolean; onClick: () => void }) {
+  const label = state === 'connected' || blocking ? t('disconnect') : state === 'connecting' ? t('cancel') : t('quickConnect');
+  return (
+    <button type="button" className={`orb orb-${blocking ? 'blocking' : state}`} onClick={onClick} disabled={state === 'disconnecting'} aria-label={label} title={label}>
+      <svg className="orb-ring" viewBox="0 0 120 120" aria-hidden>
+        <circle className="orb-track" cx="60" cy="60" r="54" />
+        <circle className="orb-arc" cx="60" cy="60" r="54" />
+      </svg>
+      <span className="orb-core">
+        <PowerIcon />
+      </span>
+    </button>
+  );
+}
+
+function ConnectSteps({ t, status }: { t: Translate; status: Status }) {
+  const at = stageOrder.indexOf(status.stage ?? 'preparing');
+  return (
+    <div className="steps" aria-live="polite">
+      <ol>
+        {stageOrder.map((stage, i) => (
+          <li key={stage} className={i < at ? 'done' : i === at ? 'now' : ''}>
+            <span />
+          </li>
+        ))}
+      </ol>
+      <div className="steps-text">
+        {t(`stage.${status.stage ?? 'preparing'}`)}
+        {status.attempts && status.attempts > 1 && status.attempt ? <small> · {t('attemptOf', { n: status.attempt, m: status.attempts })}</small> : null}
+      </div>
+    </div>
+  );
+}
+
 export function Home(props: Props) {
   const { t, lang, profile, status, settings, activity } = props;
   const connected = status.state === 'connected';
@@ -106,110 +146,155 @@ export function Home(props: Props) {
     return { x: markers.reduce((s, m) => s + m.x, 0) / markers.length, y: markers.reduce((s, m) => s + m.y, 0) / markers.length };
   }, [shown, markers]);
 
-  let title = shown ? locationLabel(shown, lang) : t('fastest');
-  if (shown?.city && shown.name && shown.city !== shown.name) title = `${title} · ${shown.city}`;
-  const stateText = connected ? t('connected') : status.state === 'connecting' ? t('connecting') : status.state === 'disconnecting' ? t('disconnecting') : t('notConnected');
-
+  const title = shown ? locationLabel(shown, lang) : t('fastest');
+  const stateText = status.blocking ? t('blockingShort') : connected ? t('connected') : status.state === 'connecting' ? t('connecting') : status.state === 'disconnecting' ? t('disconnecting') : t('notConnected');
+  const tone = connected ? 'ok' : busy ? 'busy' : status.blocking ? 'warn' : 'bad';
   const target: AppLocation | undefined = settings.locationId === null ? undefined : byId.get(settings.locationId);
   const usedProtocol = protocolName(status.protocol);
+  const press = () => (connected || status.blocking || status.state === 'connecting' ? props.onDisconnect() : props.onConnect(settings.locationId));
+  const problem = !status.blocking && (status.error ?? (status.notice === 'stalled' || status.notice === 'no_traffic' ? status.notice : undefined));
+  const renewUrl = profile.renewUrl || profile.supportUrl;
 
   return (
     <div className="home">
-      <section className={connected ? 'hero live-on' : 'hero'}>
-        <WorldMap markers={markers} focus={focus} rtl={lang === 'fa'} />
-        {connected && (
-          <div className="hero-live">
-            <LiveChart t={t} samples={props.live} />
-          </div>
-        )}
-        <div className="hero-status">
-          <div className="status-head">
-            <span className={`status-badge ${connected ? 'ok' : busy ? 'busy' : 'bad'}`}>
-              <ShieldIcon off={!connected} />
+      {profile.stats && settings.shareStats === null && <StatsConsent t={t} onAnswer={props.onShareStats} />}
+      <div className="home-top">
+        <section className={`control card-glass tone-${tone}`}>
+          <div className="control-head">
+            <span className={`state-chip ${tone}`}>
+              <i />
+              {stateText}
             </span>
-            <div>
-              <h1>{title}</h1>
-              <div className={`status-text ${connected ? 'ok' : busy ? 'busy' : 'bad'}`}>
-                {stateText}
-                {connected && status.since ? (
-                  <>
-                    {' · '}
-                    <span dir="ltr">{clock(now - status.since)}</span>
-                  </>
-                ) : null}
-              </div>
-              {(connected || status.state === 'connecting') && status.protocol && (
-                <div className="status-sub" dir="ltr">
+            {connected && status.since ? (
+              <span className="timer" dir="ltr">
+                {clock(now - status.since)}
+              </span>
+            ) : null}
+          </div>
+          <PowerOrb t={t} state={status.state} blocking={status.blocking} onClick={press} />
+          {status.state === 'connecting' ? (
+            <ConnectSteps t={t} status={status} />
+          ) : (
+            <div className="control-sub">
+              {connected ? (
+                <span dir="ltr">
                   {usedProtocol} · {status.configName}
-                </div>
+                </span>
+              ) : (
+                <span className="muted">{status.blocking ? t('blocking') : t('tapToConnect')}</span>
               )}
             </div>
-          </div>
-          <div className="hero-pickers">
-            <button type="button" className="location-pick" onClick={props.onAllLocations} title={t('changeLocation')}>
-              <Flag code={target ? target.countryCode : null} size={26} />
-              <span>{target ? locationLabel(target, lang) : t('fastest')}</span>
-              <ChevronIcon />
-            </button>
-            <ProtocolSwitch t={t} profile={profile} value={settings.protocol} onChange={props.onProtocol} />
-          </div>
-          <div className="hero-actions">
-            {connected || status.blocking ? (
-              <button type="button" className="btn btn-secondary btn-lg" onClick={props.onDisconnect}>
-                {t('disconnect')}
-              </button>
-            ) : status.state === 'connecting' ? (
-              <button type="button" className="btn btn-secondary btn-lg" onClick={props.onDisconnect}>
-                {t('cancel')}
-              </button>
-            ) : (
-              <button type="button" className="btn btn-primary btn-lg" disabled={busy} onClick={() => props.onConnect(settings.locationId)}>
-                {t('quickConnect')}
-              </button>
-            )}
-          </div>
-        </div>
-      </section>
+          )}
+          <button type="button" className="location-pick wide" onClick={props.onAllLocations} title={t('changeLocation')}>
+            <Flag code={target ? target.countryCode : null} size={30} />
+            <span className="pick-text">
+              <b>{target ? locationLabel(target, lang) : t('fastest')}</b>
+              <small>{target?.city || t('changeLocation')}</small>
+            </span>
+            <ChevronIcon />
+          </button>
+          <ProtocolSwitch t={t} profile={profile} value={settings.protocol} onChange={props.onProtocol} />
+        </section>
 
-      {status.blocking && <div className="banner warn">{t('blocking')}</div>}
-      {!status.blocking && status.error && (
-        <div className="banner error">
-          <span>{errorText(t, status.error)}</span>
-          {status.error === 'protocol_failed' && settings.protocol !== 'auto' && (
-            <button type="button" className="link-btn" onClick={() => props.onProtocol('auto')}>
-              {t('autoShort')}
-            </button>
-          )}
-          {(status.error === 'all_failed' || status.error === 'connection_lost' || status.error === 'protocol_failed') && (
-            <button type="button" className="link-btn" onClick={() => props.onOpenSettings('support')}>
-              {t('reportShort')}
-            </button>
-          )}
-        </div>
-      )}
-      {status.notice === 'stalled' && (
-        <div className="banner error">
-          <span>{t('notice.stalled', { protocol: usedProtocol })}</span>
-          {settings.protocol !== 'auto' && (
-            <button type="button" className="link-btn" onClick={() => props.onProtocol('auto')}>
-              {t('autoShort')}
-            </button>
-          )}
-        </div>
-      )}
+        <section className={connected ? 'map-card live-on' : 'map-card'}>
+          <WorldMap markers={markers} focus={focus} rtl={lang === 'fa'} />
+          <div className="map-caption">
+            <Flag code={shown ? shown.countryCode : null} size={44} />
+            <div>
+              <h1>{title}</h1>
+              <span className="muted">{shown?.city || (shown ? '' : t('fastestHint'))}</span>
+            </div>
+          </div>
+          <div className="map-badges">
+            <span className={settings.killSwitch ? 'badge-on' : ''}>
+              <ShieldIcon off={!settings.killSwitch} /> {t('killSwitch')}
+            </span>
+            {settings.iranDirect && <span className="badge-on">{t('iranDirectShort')}</span>}
+          </div>
+        </section>
+      </div>
+
+      {problem && <ErrorCard {...props} error={problem} protocol={usedProtocol} renewUrl={renewUrl} supportUrl={profile.supportUrl} />}
       {status.notice === 'switched' && <div className="banner info">{t('notice.switched', { protocol: usedProtocol })}</div>}
-      {status.notice && status.notice !== 'stalled' && status.notice !== 'switched' && <div className="banner warn">{t(`notice.${status.notice}`)}</div>}
+      {status.notice && !['stalled', 'switched', 'no_traffic'].includes(status.notice) && <div className="banner warn">{t(`notice.${status.notice}`)}</div>}
+
+      {connected && <LivePanel t={t} samples={props.live} protocol={usedProtocol} />}
 
       <Recents {...props} byId={byId} usable={usable} />
 
       <div className="home-grid">
-        <Statistics t={t} lang={lang} activity={activity} account={profile.account} />
-        <div className="stack">
-          <AccountCard t={t} profile={profile} fetchedAt={props.fetchedAt} onOpen={() => props.onOpenSettings('account')} />
-          <Protection t={t} settings={settings} onOpen={props.onOpenSettings} />
-        </div>
+        <PlanCard t={t} profile={profile} fetchedAt={props.fetchedAt} renewUrl={renewUrl} onOpen={() => props.onOpenSettings('account')} />
+        <Statistics t={t} lang={lang} activity={activity} />
+        <Protection t={t} settings={settings} onOpen={props.onOpenSettings} />
       </div>
     </div>
+  );
+}
+
+// An error with its support number, in words, with what can be done about it right there.
+function ErrorCard({ t, error, protocol, settings, renewUrl, supportUrl, onConnect, onProtocol, onAllLocations, onOpenSettings, onRefresh }: Props & { error: string; protocol: string; renewUrl?: string; supportUrl?: string }) {
+  const info = errorInfo(error);
+  const text = error === 'stalled' ? t('notice.stalled', { protocol }) : error === 'no_traffic' ? t('notice.no_traffic') : errorText(t, error);
+  const actions: Record<ErrorAction, (() => void) | null> = {
+    retry: () => onConnect(settings.locationId),
+    auto: settings.protocol !== 'auto' ? () => onProtocol('auto') : null,
+    location: onAllLocations,
+    diagnose: () => onOpenSettings('support'),
+    report: () => onOpenSettings('support'),
+    renew: renewUrl ? () => void window.dt.openExternal(renewUrl) : null,
+    refresh: onRefresh,
+    signIn: null,
+    support: supportUrl ? () => void window.dt.openExternal(supportUrl) : null,
+  };
+  const shown = info.actions.filter((a) => actions[a]);
+  return (
+    <section className={`error-card ${error.startsWith('plan_') ? 'plan' : ''}`} role="alert">
+      <div className="error-icon">
+        <AlertIcon />
+      </div>
+      <div className="error-body">
+        <div className="error-title">
+          <b>{t(`errorTitle.${errorGroup(info.code)}`)}</b>
+          <code dir="ltr">{info.code}</code>
+        </div>
+        <p>{text}</p>
+      </div>
+      {shown.length > 0 && (
+        <div className="error-actions">
+          {shown.map((a, i) => (
+            <button key={a} type="button" className={i === 0 ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm'} onClick={() => actions[a]?.()}>
+              {t(`action.${a}`)}
+            </button>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function errorGroup(code: string): string {
+  return ({ '1': 'plan', '2': 'connect', '3': 'network', '4': 'device' } as Record<string, string>)[code.charAt(3)] ?? 'other';
+}
+
+function StatsConsent({ t, onAnswer }: { t: Translate; onAnswer: (yes: boolean) => void }) {
+  return (
+    <section className="consent card-glass">
+      <div className="consent-icon">
+        <ChartIcon />
+      </div>
+      <div className="consent-text">
+        <b>{t('statsAskTitle')}</b>
+        <p className="muted">{t('statsAskText')}</p>
+      </div>
+      <div className="consent-actions">
+        <button type="button" className="btn btn-primary btn-sm" onClick={() => onAnswer(true)}>
+          {t('statsYes')}
+        </button>
+        <button type="button" className="btn btn-ghost btn-sm" onClick={() => onAnswer(false)}>
+          {t('statsNo')}
+        </button>
+      </div>
+    </section>
   );
 }
 
@@ -247,13 +332,13 @@ function Recents({ t, lang, profile, pings, activity, onConnect, onAllLocations,
   );
 }
 
-function Statistics({ t, lang, activity, account }: { t: Translate; lang: Language; activity: Activity; account: AppAccount }) {
+function Statistics({ t, lang, activity }: { t: Translate; lang: Language; activity: Activity }) {
   const days = lastDays(activity, 7);
   const max = Math.max(3600, ...days.map((d) => d.seconds));
   const total = days.reduce((s, d) => s + d.seconds, 0);
   const weekday = new Intl.DateTimeFormat(lang === 'fa' ? 'fa-IR' : 'en-US', { weekday: 'short' });
   return (
-    <section className="card stats">
+    <section className="card card-glass stats">
       <div className="card-head">
         <h3>{t('timeConnected')}</h3>
         <span className="muted">
@@ -270,37 +355,7 @@ function Statistics({ t, lang, activity, account }: { t: Translate; lang: Langua
           </div>
         ))}
       </div>
-      <UsageBar t={t} account={account} />
     </section>
-  );
-}
-
-// The plan's traffic as one bar: green, amber from 80% and red from 95%.
-function UsageBar({ t, account }: { t: Translate; account: AppAccount }) {
-  const u = usageOf(account);
-  const ltr = (text: string) => <span dir="ltr">{text}</span>;
-  return (
-    <div className={`usage ${u.level}`}>
-      <div className="usage-head">
-        <span className="usage-title">{t('traffic')}</span>
-        {u.percent !== null ? <span className="usage-percent" dir="ltr">{u.percent}%</span> : <span className="muted">{t('unlimitedTraffic')}</span>}
-      </div>
-      <div className={u.percent === null ? 'usage-track unlimited' : 'usage-track'} role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={u.percent ?? undefined}>
-        <div className="usage-fill" style={{ width: `${u.percent ?? 100}%` }} />
-      </div>
-      <div className="usage-foot">
-        <span>{u.total > 0 ? t('usedOf', { used: '\u2068' + bytes(u.used) + '\u2069', total: '\u2068' + bytes(u.total) + '\u2069' }) : ltr(bytes(u.used))}</span>
-        {u.left !== null && <span className="muted">{t('trafficLeft', { n: '\u2068' + bytes(u.left) + '\u2069' })}</span>}
-      </div>
-      <div className="usage-split muted">
-        <span>
-          <ArrowUpIcon /> {t('uploaded')} {ltr(bytes(account.upload))}
-        </span>
-        <span>
-          <ArrowDownIcon /> {t('downloaded')} {ltr(bytes(account.download))}
-        </span>
-      </div>
-    </div>
   );
 }
 
@@ -312,28 +367,66 @@ export function ago(t: Translate, at: number, now = Date.now()): string {
   return t('hoursAgo', { n: Math.floor(min / 60) });
 }
 
-function AccountCard({ t, profile, fetchedAt, onOpen }: { t: Translate; profile: AppProfile; fetchedAt: number; onOpen: () => void }) {
+// The plan at a glance: a ring of the traffic used (amber from 80%, red from 95%), the days left and
+// the Renew button when the panel gives one.
+function PlanCard({ t, profile, fetchedAt, renewUrl, onOpen }: { t: Translate; profile: AppProfile; fetchedAt: number; renewUrl?: string; onOpen: () => void }) {
   const a = profile.account;
-  const used = a.upload + a.download;
-  const percent = a.total > 0 ? Math.min(100, (used / a.total) * 100) : 0;
-  const expiry = a.expiryTime > 0 ? t('daysLeft', { n: daysLeft(a.expiryTime) }) : a.expiryTime < 0 ? t('firstUse') : t('never');
+  const u = usageOf(a);
+  const r = 46;
+  const c = 2 * Math.PI * r;
+  const days = a.expiryTime > 0 ? daysLeft(a.expiryTime) : null;
+  const ending = (days !== null && days <= 3) || u.level !== 'ok';
   return (
-    <button type="button" className="card account-card" onClick={onOpen}>
+    <section className={`card card-glass plan-card ${u.level}`}>
       <div className="card-head">
         <h3>{t('yourAccount')}</h3>
         <span className={a.enabled ? 'pill ok' : 'pill bad'}>{a.enabled ? t('active') : t('inactive')}</span>
       </div>
-      <div className="usage-line">
-        <span dir="ltr">
-          {bytes(used)} / {a.total > 0 ? bytes(a.total) : '∞'}
-        </span>
-        <span className="muted">{expiry}</span>
+      <div className="plan-body">
+        <div className="ring" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={u.percent ?? undefined}>
+          <svg viewBox="0 0 110 110" aria-hidden>
+            <circle className="ring-track" cx="55" cy="55" r={r} />
+            <circle className="ring-fill" cx="55" cy="55" r={r} strokeDasharray={`${((u.percent ?? 100) / 100) * c} ${c}`} />
+          </svg>
+          <div className="ring-text">
+            <b dir="ltr">{u.percent === null ? '∞' : `${u.percent}%`}</b>
+            <small>{t('traffic')}</small>
+          </div>
+        </div>
+        <div className="plan-facts">
+          <div>
+            <small className="muted">{t('trafficUsed')}</small>
+            <b dir="ltr">
+              {bytes(u.used)}
+              {u.total > 0 ? ` / ${bytes(u.total)}` : ''}
+            </b>
+          </div>
+          <div>
+            <small className="muted">{t('timeLeft')}</small>
+            <b>{days !== null ? t('daysLeft', { n: days }) : a.expiryTime < 0 ? t('firstUse') : t('never')}</b>
+          </div>
+          <div className="plan-split muted">
+            <span>
+              <ArrowUpIcon /> <span dir="ltr">{bytes(a.upload)}</span>
+            </span>
+            <span>
+              <ArrowDownIcon /> <span dir="ltr">{bytes(a.download)}</span>
+            </span>
+          </div>
+        </div>
       </div>
-      <div className="meter">
-        <div style={{ width: `${a.total > 0 ? percent : 0}%` }} />
+      <div className="plan-actions">
+        {renewUrl && (
+          <button type="button" className={ending ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm'} onClick={() => void window.dt.openExternal(renewUrl)}>
+            {t('renew')}
+          </button>
+        )}
+        <button type="button" className="btn btn-ghost btn-sm" onClick={onOpen}>
+          {t('account')}
+        </button>
+        {fetchedAt > 0 && <small className="muted updated">{t('updatedAgo', { when: ago(t, fetchedAt) })}</small>}
       </div>
-      {fetchedAt > 0 && <small className="muted updated">{t('updatedAgo', { when: ago(t, fetchedAt) })}</small>}
-    </button>
+    </section>
   );
 }
 
@@ -345,7 +438,7 @@ function Protection({ t, settings, onOpen }: { t: Translate; settings: Settings;
     [t('splitTunneling'), settings.splitTunneling || settings.iranDirect, 'split'],
   ];
   return (
-    <div className="card list-card">
+    <div className="card card-glass list-card">
       {items.map(([label, on, section]) => (
         <button key={label} type="button" className="list-item" onClick={() => onOpen(section)}>
           <span>{label}</span>
