@@ -142,7 +142,8 @@ class UiTourTest {
             device.findObject(By.text(fa("fastest"))).click()
             assertTrue("connected: ${VpnState.status.value}", waitFor(60_000) { VpnState.status.value.state == ConnState.Connected })
             shot("12-connected")
-            // The live panel sits under the map while connected.
+            // The live panel sits under the map while connected; a few answered pings draw its curve.
+            waitFor(25_000) { VpnState.live.value.count { (it.ms ?: -1) > 0 } >= 5 }
             device.swipe(device.displayWidth / 2, device.displayHeight * 3 / 4, device.displayWidth / 2, device.displayHeight / 4, 40)
             see("the live panel", By.text(fa("livePingShort")))
             shot("12b-connected-live")
